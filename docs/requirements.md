@@ -75,7 +75,7 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
   - 桌面/显示器：Web 控制台列出所有显示器和当前打开的窗口；选择显示器后截屏预览、拖框选区；「控制连接哪些窗口或桌面」都在网页里完成。
   - 区域：在截图预览上框选 480×320（或任意区域等比缩放）；多显示器、DPI 感知坐标。
   - 窗口：Web 控制台列出可见顶层窗口（Linux X11 用 `xdotool`，Windows 用 `pywin32`），选中后按窗口当前几何用 `mss` 跟随抓取并缩放到 480×320；窗口被遮挡时抓到上层内容。WGC 抗遮挡抓取（Windows）与 Wayland portal 列为后续增强。
-- **H-04 画面管线**：抓帧 → 缩放到 480×320（BICUBIC；1:1 区域/窗口文字最清楚）→ 瓦片模式按 16×16 差分，`pack_tiles` 把连续同行瓦片打包成 ≤16 块/消息（约 8.2KB）；视频模式整帧 JPEG（自适应质量 ≤14.8KB）；静止零流量；连接/切回瓦片时发全屏 keyframe。
+- **H-04 画面管线**：抓帧 → 缩放到 480×320（BICUBIC；1:1 区域/窗口文字最清楚）→ 默认 auto：小变化（≤90 块瓦片）发 16×16 差分瓦片，`pack_tiles` 连续同行打包 ≤16 块/消息（约 8.2KB）；大变化（滚动/翻页/视频）整帧 JPEG（质量优先：默认 q55、优先 ≤10KB、下限 25、硬上限 14.8KB）；静止零流量；连接/切回瓦片时发全屏 keyframe。
 - **H-05 节拍与上限**：源抓取 1–30fps（Web 预设 10/15/20/30），默认 10；JPEG 视频模式高变化全屏实测约 7–8fps（受 27MHz SPI 整屏刷新限制）。
 - **H-06 通知入口**：
   - **API**：`POST /api/notify`（title/body/app/priority/ttl/sound）；
@@ -89,7 +89,7 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
 - **H-10 安全**：仅局域网；token 鉴权；不连外网；投屏默认手动启动，不自动开机即投。
 - **H-11 设备地址配置**：控制台填 ESP32 地址 → 主机经设备 HTTP `POST /config` 下发本机地址:端口 → 设备保存 NVS 并重连 WS；配置持久化到当前目录 `deskcast.json`。
 - **H-12 设备信息/重启**：`GET /api/device/info` 读取设备 `/config`（名称/固件/IP/回连主机/配网热点名）；`POST /api/device/reboot` 重启设备。
-- **H-13 视频模式开关**：`POST /api/encoding` 在 tiles/jpeg 间切换并持久化；Web 控制台勾选「视频模式（JPEG）」。
+- **H-13 编码模式**：`POST /api/encoding` 在 auto（默认）/ tiles（最清晰）/ jpeg（视频）间切换并持久化；Web 控制台下拉选择；选 auto/jpeg 自动提示 FPS 30。
 - **H-14 Windows 窗口枚举**：`pywin32` 纳入依赖与 CI 校验；`EnumWindows` 过滤工具窗口/挂起 UWP/最小化/过小窗口，DWM 扩展边框 + DPI 感知；缺依赖明确报错。
 
 **平台适配**
