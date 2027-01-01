@@ -1,6 +1,10 @@
-// DeskCast device firmware (ESP32 + 3.5" ILI9488 480x320 SPI TFT).
+// DeskCast 设备固件（ESP32 + 3.5 寸 ILI9488 480x320 SPI TFT）。
+// 中文注释：本固件不含触摸代码（触摸 UI 已归档到分支 archive/touch-ui-v0.2.3）。
 //
 // What it does:
+//   * 配网：长按 BOOT 2.5 秒开启 SoftAP 热点 DeskCast-XXXX + 网页门户
+//     http://192.168.4.1；手机/电脑连接热点后选 WiFi、填主机地址并保存。
+//     新配置先暂存在 RAM，STA 真正连上 WiFi 后才写入 NVS，失败/取消保留旧密钥。
 //   * WiFi configuration: NVS stored; first boot / failure / BOOT long-press
 //     starts a SoftAP + captive portal (http://192.168.4.1) to configure
 //     2.4GHz WiFi and host address. After STA connects successfully the AP is
@@ -10,17 +14,20 @@
 //     RGB565 tile deltas and draw them directly with LovyanGFX (no full
 //     framebuffer; classic ESP32 has no PSRAM).
 //   * Show `notify` JSON messages as a top overlay (Chinese via efontCN_16),
-//     dismiss on timeout / BOOT short press / touch tap, then ask the host to
-//     refresh the covered 96px band (`refresh_rect`).
-//   * Touch UI (v0.2.3): persistent top-right "WiFi 设置" button opens status
-//     (IP / host / WS / NTP time), WiFi scan list + on-screen keyboard to switch
-//     networks, connection progress/result screen; corner button overlay skips
-//     its 96x32 tile region while projection is running.
+//     dismiss on timeout / BOOT short press, then ask the host to refresh the
+//     covered 96px band (`refresh_rect`).
+//   * Device HTTP (STA): GET /config, POST /config (host address update),
+//     POST /reboot, POST /ota. WebSocket binary type 0x03 carries whole-frame
+//     JPEG (video mode, decoded with LovyanGFX drawJpg); type 0x01 carries
+//     RGB565 tiles, with contiguous row runs coalesced into wide pushImage.
+//     The touch UI from v0.2.3 is archived in branch archive/touch-ui-v0.2.3
+//     and is not part of this lean build.
 //
-// Wiring: docs/wiring.md (display SCK18/MOSI23/MISO19/CS4/DC16/RST17/BL32,
-//         touch HSPI SCLK25/MOSI26/MISO34/CS33/IRQ35).
+// Wiring: docs/wiring.md (display SCK18/MOSI23/MISO19/CS4/DC16/RST17/BL32;
+//         touch pins are wired in hardware but unused by this firmware).
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebSocketsClient.h>
 #include <LovyanGFX.hpp>
 #include <ArduinoJson.h>
@@ -28,14 +35,13 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Update.h>
-#include <time.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
 #define HAVE_SECRETS_DEFAULTS 1
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.2.3"
+#define FW_VERSION "v0.3.0"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -46,13 +52,6 @@ static const int PIN_DC   = 16;
 static const int PIN_RST  = 17;
 static const int PIN_BL   = 32;
 static const int PIN_BOOT = 0;
-
-// XPT2046 resistive touch on its own HSPI bus (display keeps VSPI untouched).
-static const int PIN_T_CLK = 25;
-static const int PIN_T_DIN = 26;
-static const int PIN_T_DO  = 34;  // input-only GPIO, fine for MISO
-static const int PIN_T_CS  = 33;
-static const int PIN_T_IRQ = 35;  // input-only; active low; optional
 
 static const uint32_t SPI_WRITE_HZ = 27000000;
 static const int SCR_W = 480;
@@ -72,7 +71,6 @@ static const uint16_t COL_TOAST_MUTED  = 0x9CF3;
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ILI9488 _panel;
   lgfx::Bus_SPI _bus;
-  lgfx::Touch_XPT2046 _touch;
  public:
   LGFX() {
     {
@@ -108,24 +106,6 @@ class LGFX : public lgfx::LGFX_Device {
       cfg.bus_shared = true;
       _panel.config(cfg);
     }
-    {
-      // Touch is wired to free GPIOs on HSPI (not shared with the display bus).
-      auto cfg = _touch.config();
-      cfg.spi_host = HSPI_HOST;
-      cfg.freq = 1000000;
-      cfg.pin_sclk = PIN_T_CLK;
-      cfg.pin_mosi = PIN_T_DIN;
-      cfg.pin_miso = PIN_T_DO;
-      cfg.pin_cs = PIN_T_CS;
-      // Always poll via SPI: GPIO35 has no pull-up and T_IRQ is optional, so a
-      // floating IRQ pin would randomly block getTouchRaw(). Polling costs ~0.5ms
-      // per call and keeps touch deterministic whether T_IRQ is wired or not.
-      cfg.pin_int = -1;
-      cfg.bus_shared = false;
-      cfg.offset_rotation = 0;
-      _touch.config(cfg);
-      _panel.setTouch(&_touch);
-    }
     setPanel(&_panel);
   }
 };
@@ -133,22 +113,23 @@ class LGFX : public lgfx::LGFX_Device {
 static LGFX lcd;
 static WebSocketsClient ws;
 
-static uint16_t tileBuf[TILE * TILE] __attribute__((aligned(4)));
+// 最多把同一行连续 16 块 16x16 瓦片合并成一次宽 pushImage。
+// stageBuf 用固定行跨度（16 块宽）暂存，避免 run 变长时前面瓦片的行错位；
+// flush 时再按实际宽度把每行紧凑拷到 runBuf 后整块推送。
+static const int MAX_RUN_TILES = 16;
+static const int STAGE_STRIDE = MAX_RUN_TILES * TILE;
+static uint16_t stageBuf[MAX_RUN_TILES * TILE * TILE] __attribute__((aligned(4)));
+static uint16_t runBuf[MAX_RUN_TILES * TILE * TILE] __attribute__((aligned(4)));
 static volatile uint32_t rxTiles = 0;
 static volatile uint32_t rxMsgs = 0;
 static volatile uint16_t lastSeq = 0;
 static volatile bool wsConnected = false;
 static bool wsStarted = false;
 static unsigned long lastStatusMs = 0;
-static volatile bool requestTouchCalibration = false;
 static volatile bool requestWsReconnect = false;
-static bool touchCalibrated = false;
+static unsigned long rebootAtMs = 0;
 
-enum UiMode : uint8_t { UI_NONE = 0, UI_STATUS, UI_WIFI_LIST, UI_WIFI_PASS, UI_WIFI_CONNECT, UI_WIFI_RESULT };
-static UiMode uiMode = UI_NONE;
-static bool uiIdleShown = false;
-
-// --- persistent config (NVS namespace "deskcast") ---
+// --- 持久化配置（NVS 命名空间 deskcast：ssid/pass/host/port/name） ---
 struct Config {
   char ssid[33] = {0};
   char pass[65] = {0};
@@ -167,7 +148,7 @@ static char toastApp[32] = {0};
 static char toastTitle[96] = {0};
 static char toastBody[256] = {0};
 
-// --- SoftAP setup portal state ---
+// --- BOOT 长按开启的 SoftAP 配网门户状态 ---
 static WebServer portalServer(80);
 static DNSServer dnsServer;
 static bool portalActive = false;
@@ -178,6 +159,8 @@ static String portalError;
 static unsigned long portalConnectMs = 0;
 static unsigned long portalStartMs = 0;
 static String scanCache;  // last completed WiFi scan result (JSON)
+static String pendingSsid, pendingPass, pendingHost, pendingName;
+static uint16_t pendingPort = 8098;
 
 static void drawStatus(const char *line1, const char *line2 = nullptr) {
   lcd.fillScreen(TFT_BLACK);
@@ -230,22 +213,15 @@ static void saveConfig(const String &ssid, const String &pass, const String &hos
   if (name.length()) strlcpy(cfg.name, name.c_str(), sizeof(cfg.name));
 }
 
-static void saveWifiConfig(const String &ssid, const String &pass) {
-  prefs.begin("deskcast", false);
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", pass);
-  prefs.end();
-  strlcpy(cfg.ssid, ssid.c_str(), sizeof(cfg.ssid));
-  strlcpy(cfg.pass, pass.c_str(), sizeof(cfg.pass));
-}
-
-static void saveHostConfig(const String &host, uint16_t port) {
+static void saveHostConfig(const String &host, uint16_t port, const String &name) {
   prefs.begin("deskcast", false);
   prefs.putString("host", host);
   prefs.putUShort("port", port ? port : 8098);
+  if (name.length()) prefs.putString("name", name);
   prefs.end();
   strlcpy(cfg.host, host.c_str(), sizeof(cfg.host));
   cfg.port = port ? port : 8098;
+  if (name.length()) strlcpy(cfg.name, name.c_str(), sizeof(cfg.name));
 }
 
 // ============================================================ setup portal
@@ -254,80 +230,157 @@ static const char PORTAL_HTML[] = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DeskCast 配网</title>
 <style>
-body{margin:0;background:#0b1020;color:#e6edf7;font:15px/1.5 -apple-system,"Noto Sans SC",sans-serif}
-.wrap{max-width:420px;margin:0 auto;padding:22px 18px}
-h1{font-size:20px;margin:6px 0 4px}
-p{color:#8aa0bf;font-size:13px;margin:4px 0 16px}
-label{display:block;font-size:12px;color:#8aa0bf;margin:12px 0 4px}
-input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #2a3b5c;background:#121a2c;color:#e6edf7;font:inherit}
-.row{display:flex;gap:8px}
-button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:8px;background:#2f7dd1;color:#fff;font-size:15px}
-button.sec{width:auto;margin:0;padding:10px 12px;background:#182234;color:#a9c3e0}
-#msg{margin-top:14px;font-size:13px;white-space:pre-wrap;color:#9fe3c0}
-.err{color:#ff9c8c!important}
-.card{background:#121a2c;border:1px solid #22314f;border-radius:12px;padding:14px}
+:root{--bg:#0b1020;--card:#121a2c;--card2:#0f1626;--line:#22314f;--text:#e6edf7;--muted:#8aa0bf;--accent:#4cc2ff;--ok:#3ddc97;--err:#ff7b72;--btn:#1d5f9e;--btn2:#182234}
+@media (prefers-color-scheme:light){:root{--bg:#f3f5f8;--card:#fff;--card2:#f5f7fa;--line:#d5dde7;--text:#1a2535;--muted:#5d6f85;--accent:#0a66b0;--ok:#0e7a52;--err:#b83227;--btn:#1d5f9e;--btn2:#eef2f7}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif}
+.wrap{max-width:460px;margin:0 auto;padding:20px 16px 28px}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+.brand{font-size:20px;font-weight:700;letter-spacing:.3px}
+.brand small{font-size:12px;font-weight:400;color:var(--muted);margin-left:6px}
+.ap{font-size:12px;color:var(--accent);border:1px solid var(--line);background:var(--card);padding:3px 9px;border-radius:999px;white-space:nowrap}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px}
+h2{font-size:14px;margin:0 0 10px;color:var(--muted);font-weight:600}
+label{display:block;font-size:12px;color:var(--muted);margin:12px 0 5px}
+label:first-of-type{margin-top:0}
+input,select{width:100%;padding:10px 11px;border-radius:9px;border:1px solid var(--line);background:var(--card2);color:var(--text);font:inherit;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+.row{display:flex;gap:8px;align-items:center}
+.row > *{min-width:0}
+button{cursor:pointer;border:0;border-radius:9px;background:var(--btn);color:#fff;font:inherit;padding:11px 14px}
+button:disabled{opacity:.55}
+button.sec{background:var(--btn2);color:var(--text);border:1px solid var(--line);white-space:nowrap;padding:10px 12px}
+button.block{width:100%;margin-top:16px;font-weight:600}
+.pw{position:relative}
+.pw input{padding-right:62px}
+.pw button{position:absolute;right:4px;top:4px;bottom:4px;padding:0 10px;background:transparent;color:var(--muted);font-size:12px}
+.hint{font-size:12px;color:var(--muted);margin-top:6px}
+details{margin-top:10px;font-size:13px;color:var(--muted)}
+summary{cursor:pointer;color:var(--accent)}
+details input{margin-top:8px}
+#msg{margin-top:14px;padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--card2);font-size:13px;color:var(--muted);display:none;white-space:pre-wrap}
+#msg.show{display:block}
+#msg.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,var(--line))}
+#msg.err{color:var(--err);border-color:color-mix(in srgb,var(--err) 45%,var(--line))}
+.progress{height:5px;border-radius:999px;background:var(--card2);border:1px solid var(--line);overflow:hidden;margin-top:12px;display:none}
+.progress.show{display:block}
+.progress i{display:block;height:100%;width:35%;background:var(--accent);border-radius:999px;animation:sl 1.1s ease-in-out infinite alternate}
+@keyframes sl{from{margin-left:0}to{margin-left:65%}}
+.steps{font-size:12px;color:var(--muted);margin:0;padding-left:18px}
+.steps li{margin:3px 0}
 </style></head><body><div class="wrap">
-<h1>DeskCast 配网</h1>
-<p>手机连接热点 <b id="ap"></b>，选择 2.4G WiFi 并填写主机地址。保存后设备会连接 WiFi，成功后自动关闭热点。</p>
+<header><div class="brand">DeskCast<small>WiFi 配网</small></div><span class="ap" id="ap">DeskCast-XXXX</span></header>
+
 <div class="card">
-<label>WiFi（仅 2.4GHz）</label>
-<div class="row"><select id="ssid"></select><button class="sec" onclick="scan()">刷新</button></div>
-<label>WiFi 密码</label><input id="pass" type="password" autocomplete="off">
-<label>主机 IP（运行 DeskCast 主机端的电脑）</label><input id="host" placeholder="192.168.1.100">
-<label>主机端口</label><input id="port" value="8098">
-<button onclick="save()">保存并连接</button>
+<h2>1. 选择 2.4GHz WiFi</h2>
+<label>网络列表</label>
+<div class="row"><select id="ssid"></select><button class="sec" id="btn-scan" type="button">刷新</button></div>
+<details><summary>找不到网络？手动输入 WiFi 名称</summary>
+<input id="manual-ssid" placeholder="手动输入 SSID（区分大小写）" autocomplete="off">
+</details>
+<label>WiFi 密码</label>
+<div class="pw"><input id="pass" type="password" autocomplete="off" placeholder="开放网络可留空"><button id="btn-eye" type="button">显示</button></div>
+<p class="hint">ESP32 仅支持 2.4GHz WiFi；扫描约需 2-4 秒。</p>
+</div>
+
+<div class="card">
+<h2>2. 主机地址</h2>
+<label>主机 IP（运行 DeskCast 主机端的电脑）</label>
+<input id="host" placeholder="例如 192.168.1.100" inputmode="decimal" autocomplete="off">
+<div class="row" style="gap:10px">
+  <div style="flex:2"><label>主机端口</label><input id="port" value="8098" inputmode="numeric"></div>
+  <div style="flex:3"><label>设备名称</label><input id="name" value="DeskCast"></div>
+</div>
+<button class="block" id="btn-save" type="button">保存并连接</button>
 <div id="msg"></div>
-</div></div>
+<div class="progress" id="prog"><i></i></div>
+</div>
+
+<div class="card">
+<h2>说明</h2>
+<ol class="steps">
+<li>保存后设备会连接所选 WiFi；成功后会自动关闭热点 <b id="ap2">DeskCast-XXXX</b> 并连回主机。</li>
+<li>连接失败只会在后台重试 STA，不会自动再开热点；再次长按 BOOT 2.5 秒可回到本页面。</li>
+<li>如果换了电脑/主机 IP：连上后可在主机端 Web 控制台「设备连接」填本设备 IP 一键更新。</li>
+</ol>
+</div>
+</div>
 <script>
 let cur={};
-async function get(u){const r=await fetch(u);return r.json();}
-function msg(t,err){const m=document.getElementById('msg');m.textContent=t;m.className=err?'err':'';}
 let scanTimer=null;
-async function scan(){
-  const sel=document.getElementById('ssid');
+let busy=false;
+const $=(id)=>document.getElementById(id);
+function msg(t,cls){const m=$('msg');m.textContent=t;m.className='show '+(cls||'');}
+function setBusy(b){busy=b;$('btn-save').disabled=b;$('btn-scan').disabled=b;$('prog').className='progress'+(b?' show':'');}
+async function get(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
+function fillNetworks(list,keep){
+  const sel=$('ssid');sel.innerHTML='';
+  for(const n of list){
+    const o=document.createElement('option');o.value=n.ssid;
+    const bars=n.rssi>-55?'强':n.rssi>-70?'中':'弱';
+    o.textContent=(n.enc?'🔒 ':'')+n.ssid+'  ·  '+n.rssi+' dBm '+bars;
+    if(n.ssid===keep)o.selected=true;
+    sel.appendChild(o);
+  }
+  if(!list.length){const o=document.createElement('option');o.value='';o.textContent='(未扫描到网络，点刷新重试)';sel.appendChild(o);}
+}
+async function scan(msgWhenEmpty){
+  if(busy)return;
+  const sel=$('ssid');const keep=sel.value||cur.ssid||'';
+  $('btn-scan').disabled=true;
+  if(msgWhenEmpty){const o=document.createElement('option');o.value='';o.textContent='扫描中… 请稍候';sel.innerHTML='';sel.appendChild(o);}
   try{
-    const r=await get('/scan'); const list=r.networks||[];
+    const r=await get('/scan');const list=r.networks||[];
     if(r.scanning && !list.length){
-      const o=document.createElement('option'); o.textContent='扫描中…'; sel.innerHTML=''; sel.appendChild(o);
-      clearTimeout(scanTimer); scanTimer=setTimeout(scan,1500); return;
+      const o=document.createElement('option');o.value='';o.textContent='扫描中…';sel.innerHTML='';sel.appendChild(o);
+      clearTimeout(scanTimer);scanTimer=setTimeout(()=>scan(false),1400);return;
     }
-    const keep=sel.value||cur.ssid||'';
-    sel.innerHTML='';
-    for(const n of list){
-      const o=document.createElement('option'); o.value=n.ssid;
-      o.textContent=n.ssid+'  ('+n.rssi+' dBm'+(n.enc?' 🔒':'')+')';
-      if(n.ssid===keep) o.selected=true;
-      sel.appendChild(o);
-    }
-    if(!list.length){ const o=document.createElement('option'); o.textContent='(未扫描到网络，点刷新重试)'; sel.appendChild(o); }
-  }catch(e){ msg('扫描失败: '+e, true); }
+    fillNetworks(list,keep);
+  }catch(e){msg('扫描失败：'+e.message,'err');}
+  finally{$('btn-scan').disabled=busy;}
 }
 async function init(){
   try{
     cur=await get('/config');
-    document.getElementById('ap').textContent=cur.ap||'DeskCast-xxxx';
-    document.getElementById('host').value=cur.host||'';
-    document.getElementById('port').value=cur.port||8098;
-    await scan();
+    const ap=cur.ap||'DeskCast-XXXX';
+    $('ap').textContent=ap;$('ap2').textContent=ap;
+    $('host').value=cur.host||'';
+    $('port').value=cur.port||8098;
+    $('name').value=cur.name||'DeskCast';
+    await scan(true);
     setInterval(poll,1200);
-  }catch(e){}
+  }catch(e){msg('读取设备配置失败：'+e.message,'err');}
 }
+$('btn-scan').addEventListener('click',()=>{msg('正在扫描 2.4G WiFi…');scan(true);});
+$('btn-eye').addEventListener('click',()=>{const p=$('pass');const show=p.type==='password';p.type=show?'text':'password';$('btn-eye').textContent=show?'隐藏':'显示';});
+$('ssid').addEventListener('change',()=>{const v=$('ssid').value;if(v)msg('已选择 '+v);});
 async function save(){
-  const ssid=document.getElementById('ssid').value;
-  const pass=document.getElementById('pass').value;
-  const host=document.getElementById('host').value.trim();
-  const port=document.getElementById('port').value.trim();
-  if(!ssid||!host){ msg('请选择 WiFi 并填写主机 IP', true); return; }
-  const fd=new FormData(); fd.append('ssid',ssid); fd.append('pass',pass); fd.append('host',host); fd.append('port',port);
-  try{ await fetch('/save',{method:'POST',body:fd}); msg('已保存，正在连接 WiFi…'); }
-  catch(e){ msg('保存失败: '+e, true); }
+  if(busy)return;
+  const manual=$('manual-ssid').value.trim();
+  const ssid=manual||$('ssid').value;
+  const pass=$('pass').value;
+  const host=$('host').value.trim();
+  const port=$('port').value.trim()||'8098';
+  const name=$('name').value.trim()||'DeskCast';
+  if(!ssid){msg('请选择或手动输入 WiFi 名称','err');return;}
+  if(!host){msg('请填写主机 IP','err');return;}
+  if(!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host)&&!/^[A-Za-z0-9.-]+$/.test(host)){msg('主机 IP 格式不对','err');return;}
+  setBusy(true);msg('正在保存配置并连接 '+ssid+' …');
+  try{
+    const fd=new FormData();fd.append('ssid',ssid);fd.append('pass',pass);fd.append('host',host);fd.append('port',port);fd.append('name',name);
+    const r=await fetch('/save',{method:'POST',body:fd});const j=await r.json().catch(()=>({}));
+    if(!r.ok||j.ok===false){setBusy(false);msg('保存失败：'+(j.error||('HTTP '+r.status)),'err');return;}
+    msg('已保存，正在连接 '+ssid+' …');
+  }catch(e){setBusy(false);msg('保存失败：'+e.message,'err');}
 }
+$('btn-save').addEventListener('click',save);
 async function poll(){
+  if(!$('msg').className.includes('show'))return;
   try{
     const s=await get('/status');
-    if(s.state==='connecting') msg('正在连接 '+s.ssid_target+' …');
-    else if(s.state==='connected') msg('已连接 WiFi，IP：'+s.ip+'，正在关闭热点并连接主机…');
-    else if(s.state==='failed') msg(s.error||'连接失败，请检查后重试', true);
+    if(s.state==='connecting'){msg('正在连接 '+(s.ssid_target||'WiFi')+' …（最多 15 秒）');}
+    else if(s.state==='connected'){setBusy(false);msg('WiFi 已连接，IP：'+(s.ip||'-')+'\n热点即将关闭，请回到主机端 Web 控制台查看设备状态。','ok');}
+    else if(s.state==='failed'){setBusy(false);msg(s.error||'连接失败：请检查密码或信号（仅支持 2.4GHz）','err');}
   }catch(e){}
 }
 init();
@@ -346,18 +399,42 @@ static void handlePortalRoot() {
   portalServer.send(200, "text/html", String(PORTAL_HTML));
 }
 
+// 配网页面扫描接口：后台异步扫描 2.4G，按 SSID 去重并按信号从强到弱返回。
 static void handlePortalScan() {
   // Non-blocking scan: WiFi.scanNetworks(true) runs in the background so the
   // portal stays responsive; results are cached until the next scan finishes.
   int n = WiFi.scanComplete();
   if (n >= 0) {
-    JsonDocument doc;
-    JsonArray arr = doc["networks"].to<JsonArray>();
-    for (int i = 0; i < n && i < 24; i++) {
+    int picked[24];
+    int pc = 0;
+    for (int i = 0; i < n && pc < 24; i++) {
       String ssid = WiFi.SSID(i);
       if (ssid.length() == 0) continue;
+      int dup = -1;
+      for (int j = 0; j < pc; j++) {
+        if (String(WiFi.SSID(picked[j])) == ssid) { dup = j; break; }
+      }
+      if (dup >= 0) {
+        if (WiFi.RSSI(i) > WiFi.RSSI(picked[dup])) picked[dup] = i;
+        continue;
+      }
+      picked[pc++] = i;
+    }
+    for (int i = 1; i < pc; i++) {
+      int key = picked[i];
+      int j = i - 1;
+      while (j >= 0 && WiFi.RSSI(picked[j]) < WiFi.RSSI(key)) {
+        picked[j + 1] = picked[j];
+        j--;
+      }
+      picked[j + 1] = key;
+    }
+    JsonDocument doc;
+    JsonArray arr = doc["networks"].to<JsonArray>();
+    for (int j = 0; j < pc; j++) {
+      int i = picked[j];
       JsonObject o = arr.add<JsonObject>();
-      o["ssid"] = ssid;
+      o["ssid"] = WiFi.SSID(i);
       o["rssi"] = WiFi.RSSI(i);
       o["enc"] = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
     }
@@ -397,13 +474,14 @@ static void handlePortalStatus() {
   doc["state"] = portalStateName();
   doc["error"] = portalError;
   doc["ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : String("");
-  doc["ssid_target"] = cfg.ssid;
+  doc["ssid_target"] = (portalState != 0 && portalState != 2 && pendingSsid.length()) ? pendingSsid : String(cfg.ssid);
   doc["ap"] = apSsid;
   String out;
   serializeJson(doc, out);
   portalServer.send(200, "application/json", out);
 }
 
+// 配网保存：只暂存 pending 配置并尝试连接；连接成功后由 loop() 写入 NVS。
 static void handlePortalSave() {
   String ssid = portalServer.arg("ssid");
   String pass = portalServer.arg("pass");
@@ -417,18 +495,26 @@ static void handlePortalSave() {
     return;
   }
   if (name.length() == 0) name = "DeskCast";
-  saveConfig(ssid, pass, host, (uint16_t)port, name);
+  // Keep the new credentials in RAM until STA actually connects; only then
+  // persist to NVS. Failure/cancel leaves the old NVS WiFi intact.
+  pendingSsid = ssid;
+  pendingPass = pass;
+  pendingHost = host;
+  pendingPort = (uint16_t)port;
+  pendingName = name;
   portalState = 1;
   portalError = "";
   portalConnectMs = millis();
   // Reconfigure STA while keeping the SoftAP alive until connection succeeds.
   WiFi.mode(WIFI_AP_STA);
-  WiFi.disconnect();
+  WiFi.disconnect(false);
   ws.disconnect();
   wsConnected = false;
   wsStarted = false;
-  WiFi.begin(cfg.ssid, cfg.pass);
-  Serial.printf("[PORTAL] save ssid=%s host=%s:%u\n", cfg.ssid, cfg.host, cfg.port);
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  WiFi.begin(pendingSsid.c_str(), pendingPass.c_str());
+  Serial.printf("[PORTAL] try ssid=%s host=%s:%u (not saved yet)\n", pendingSsid.c_str(), pendingHost.c_str(), pendingPort);
   portalServer.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -443,10 +529,16 @@ static WebServer deviceHttp(80);
 static bool deviceHttpActive = false;
 static bool deviceHttpRoutesReady = false;
 
+// 设备 STA 模式 HTTP 接口：/config（读取/更新主机地址）、/reboot、/ota。
 static void setupDeviceHttpRoutes() {
   deviceHttp.on("/", HTTP_GET, []() {
-    String s = String("{\"device\":\"DeskCast\",\"fw\":\"") + FW_VERSION + "\"}";
-    deviceHttp.send(200, "application/json", s);
+    JsonDocument doc;
+    doc["device"] = "DeskCast";
+    doc["name"] = cfg.name;
+    doc["fw"] = FW_VERSION;
+    String out;
+    serializeJson(doc, out);
+    deviceHttp.send(200, "application/json", out);
   });
   deviceHttp.on("/config", HTTP_GET, []() {
     JsonDocument doc;
@@ -456,6 +548,7 @@ static void setupDeviceHttpRoutes() {
     doc["host"] = cfg.host;
     doc["port"] = cfg.port;
     doc["ip"] = WiFi.localIP().toString();
+    doc["ap"] = apSsid;
     String out;
     serializeJson(doc, out);
     deviceHttp.send(200, "application/json", out);
@@ -471,25 +564,34 @@ static void setupDeviceHttpRoutes() {
       return;
     }
     String host = String((const char *)(doc["host"] | ""));
-    int port = doc["port"].isNull() ? 8098 : (int)doc["port"];
+    String name = String((const char *)(doc["name"] | ""));
+    int port = doc["port"].isNull() ? cfg.port : (int)doc["port"];
     host.trim();
+    name.trim();
     if (host.length() == 0 || host.length() >= (int)sizeof(cfg.host) || host.indexOf(' ') >= 0) {
       deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid host\"}");
       return;
     }
     if (port <= 0 || port > 65535) port = 8098;
-    saveHostConfig(host, (uint16_t)port);
+    if (name.length() >= (int)sizeof(cfg.name)) name = name.substring(0, sizeof(cfg.name) - 1);
+    saveHostConfig(host, (uint16_t)port, name);
     requestWsReconnect = true;
-    Serial.printf("[DEV] HTTP config saved host=%s:%u\n", cfg.host, cfg.port);
+    Serial.printf("[DEV] HTTP config saved host=%s:%u name=%s\n", cfg.host, cfg.port, cfg.name);
     JsonDocument out;
     out["ok"] = true;
     out["device"] = "DeskCast";
     out["fw"] = FW_VERSION;
+    out["name"] = cfg.name;
     out["host"] = cfg.host;
     out["port"] = cfg.port;
     String body;
     serializeJson(out, body);
     deviceHttp.send(200, "application/json", body);
+  });
+  deviceHttp.on("/reboot", HTTP_POST, []() {
+    Serial.println("[DEV] HTTP reboot requested");
+    deviceHttp.send(200, "application/json", "{\"ok\":true}");
+    rebootAtMs = millis() + 400;
   });
   deviceHttp.on("/ota", HTTP_POST, []() {
     bool ok = !Update.hasError();
@@ -523,7 +625,7 @@ static void startDeviceHttp() {
   }
   deviceHttp.begin();
   deviceHttpActive = true;
-  Serial.println("[DEV] device HTTP (OTA) listening on :80");
+  Serial.println("[DEV] device HTTP (config/reboot/OTA) listening on :80");
 }
 
 static void stopDeviceHttp() {
@@ -533,12 +635,21 @@ static void stopDeviceHttp() {
   Serial.println("[DEV] device HTTP stopped");
 }
 
+static unsigned long portalConnectedMs = 0;
+static void startWs();
+
+// 打开配网热点：暂停主机 WS/设备 HTTP 并断开 STA，避免扫描/网页受推流干扰。
 static void startPortal() {
   if (portalActive) return;
-  uiMode = UI_NONE;
-  uiIdleShown = false;
+  Serial.println("[PORTAL] opening setup portal");
   stopDeviceHttp();  // port 80 is shared with the device HTTP server
+  // Drop the host link and STA association while portal is open: this avoids
+  // WS traffic competing with scans and makes the portal AP independent.
+  ws.disconnect();
+  wsConnected = false;
+  wsStarted = false;
   WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect(false);
   WiFi.softAP(apSsid.c_str());
   delay(100);
   if (!portalRoutesReady) {
@@ -555,22 +666,38 @@ static void startPortal() {
   portalActive = true;
   portalStartMs = millis();
   scanCache = "";
+  portalState = 0;
+  portalError = "";
+  portalConnectedMs = 0;
+  pendingSsid = "";
+  pendingPass = "";
+  pendingHost = "";
+  pendingPort = 8098;
+  pendingName = "";
   WiFi.scanNetworks(true);  // async scan for the portal dropdown
-  if (portalState == 1) portalState = 0;  // stale connecting state
+  WiFi.mode(WIFI_AP_STA);
   Serial.printf("[PORTAL] AP=%s ip=%s\n", apSsid.c_str(), WiFi.softAPIP().toString().c_str());
   drawStatus("WiFi setup", apSsid.c_str());
 }
 
+// 关闭配网热点：连上 WiFi 则启动 HTTP/WS；否则用 NVS 里保存的旧配置重连。
 static void closePortal() {
   if (!portalActive) return;
-  uiIdleShown = false;
   dnsServer.stop();
   portalServer.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   portalActive = false;
+  portalState = 0;
   Serial.println("[PORTAL] AP closed");
-  if (WiFi.status() == WL_CONNECTED) startDeviceHttp();
+  if (WiFi.status() == WL_CONNECTED) {
+    startDeviceHttp();
+    startWs();
+  } else if (cfg.ssid[0]) {
+    WiFi.disconnect();
+    WiFi.begin(cfg.ssid, cfg.pass);
+    Serial.println("[PORTAL] reconnect saved WiFi");
+  }
 }
 
 static void requestRefreshRect(int x, int y, int w, int h) {
@@ -621,907 +748,6 @@ static String takeLine(const String &text, size_t &pos, int maxW) {
     line = trial;
   }
   return line;
-}
-
-
-// ============================================================ touch UI (status / WiFi)
-// Top-right corner button is an overlay: while visible, tiles overlapping it are
-// skipped (like the toast band). While a UI screen is open all tiles are skipped
-// and a full refresh is requested after closing, so projection resumes cleanly.
-static void dismissToast(const char *action);
-
-static constexpr uint16_t uiRgb(uint8_t r, uint8_t g, uint8_t b) {
-  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-}
-static const uint16_t COL_UI_BG     = uiRgb(11, 16, 32);
-static const uint16_t COL_UI_PANEL  = uiRgb(18, 26, 44);
-static const uint16_t COL_UI_PANEL2 = uiRgb(28, 40, 64);
-static const uint16_t COL_UI_BTN    = uiRgb(31, 79, 145);
-static const uint16_t COL_UI_BORDER = uiRgb(50, 76, 118);
-static const uint16_t COL_UI_TEXT   = uiRgb(230, 237, 247);
-static const uint16_t COL_UI_MUTED  = uiRgb(138, 160, 191);
-static const uint16_t COL_UI_ACCENT = uiRgb(76, 194, 255);
-static const uint16_t COL_UI_OK     = uiRgb(61, 220, 151);
-static const uint16_t COL_UI_WARN   = uiRgb(255, 180, 84);
-static const uint16_t COL_UI_ERR    = uiRgb(255, 107, 107);
-
-static const int UI_BTN_X = 384, UI_BTN_Y = 0, UI_BTN_W = 96, UI_BTN_H = 32;
-
-static const int WIFI_SCAN_MAX = 24;
-static const int WIFI_ROWS_PER_PAGE = 6;
-
-struct WifiEntry {
-  String ssid;
-  int8_t rssi;
-  uint8_t enc;
-};
-static WifiEntry wifiEntries[WIFI_SCAN_MAX];
-static int wifiEntryCount = 0;
-static int wifiListPage = 0;
-static bool wifiScanRunning = false;
-static unsigned long wifiScanStartMs = 0;
-
-static String uiSsid;
-static String uiPass;
-static bool uiPassShow = false;
-static bool uiKbForSsid = false;
-static bool uiKbShift = false;
-static bool uiKbSymbols = false;
-
-static unsigned long wifiConnStartMs = 0;
-static unsigned long uiConnLastSec = 0xFFFFFFFF;
-static bool uiResultSuccess = false;
-static String uiResultMsg;
-static unsigned long uiResultUntilMs = 0;
-static unsigned long uiResultLastSec = 0xFFFFFFFF;
-static unsigned long uiIdleSecond = 0xFFFFFFFF;
-
-static void drawWifiList();
-static void drawKeyboard();
-static void uiDrawResult();
-static void uiDrawResultDynamic();
-static void uiDrawConnecting();
-static void uiDrawConnectingSec();
-
-static const int KB_TOP = 72;
-static const int KB_ROW_H = 39;
-static const int KB_KEY_H = 36;
-static const int CTRL_Y = 272;
-static const int CTRL_H = 38;
-
-static const char *const KB_LETTERS[5][10] = {
-  {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
-  {"a", "s", "d", "f", "g", "h", "j", "k", "l", "-"},
-  {"z", "x", "c", "v", "b", "n", "m", ".", "_", "@"},
-  {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
-  {"#", "$", "%", "&", "*", "+", "=", "?", "!", "~"}
-};
-static const char *const KB_SYMBOLS[5][10] = {
-  {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
-  {"!", "@", "#", "$", "%", "^", "&", "*", "(", ")"},
-  {"-", "_", "=", "+", "[", "]", "{", "}", ";", ":"},
-  {",", ".", "/", "\\", "|", "?", "~", "\"", "'", "`"},
-  {"<", ">", "$", "%", "&", "*", "+", "=", "?", "!"}
-};
-
-static bool uiHit(int tx, int ty, int x, int y, int w, int h) {
-  return tx >= x && tx < x + w && ty >= y && ty < y + h;
-}
-
-static bool uiStaUp() {
-  return WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0;
-}
-
-static bool uiFontReady() {
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextSize(1);
-  lcd.setTextWrap(false);
-  return true;
-}
-
-static bool uiClock(struct tm &out) {
-  time_t nowSec = time(nullptr);
-  if (nowSec < 1700000000) return false;
-  localtime_r(&nowSec, &out);
-  return true;
-}
-
-static String uiTimeText(bool withDate) {
-  struct tm tm;
-  if (!uiClock(tm)) return "NTP 同步中...";
-  char buf[32];
-  if (withDate) strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
-  else strftime(buf, sizeof(buf), "%m-%d %H:%M", &tm);
-  return String(buf);
-}
-
-static void uiPopLastUtf8(String &s) {
-  while (s.length() > 0) {
-    uint8_t c = (uint8_t)s.charAt(s.length() - 1);
-    s.remove(s.length() - 1);
-    if ((c & 0xC0) != 0x80) break;
-  }
-}
-
-// Clip text to maxW pixels using the current font; appends ".." when cut.
-static String uiClip(const String &text, int maxW) {
-  String out;
-  size_t pos = 0;
-  while (pos < text.length()) {
-    size_t p0 = pos;
-    String ch = utf8Next(text, pos);
-    String trial = out + ch;
-    if (lcd.textWidth(trial.c_str()) > maxW) {
-      pos = p0;
-      break;
-    }
-    out = trial;
-  }
-  if (pos < text.length()) {
-    while (out.length() > 0 && lcd.textWidth((out + "..").c_str()) > maxW) uiPopLastUtf8(out);
-    out += "..";
-  }
-  return out;
-}
-
-// Keep the tail visible (for text fields); prefix ".." when cut.
-static String uiClipTail(const String &text, int maxW) {
-  if (lcd.textWidth(text.c_str()) <= maxW) return text;
-  const String dots = "..";
-  int maxContentW = maxW - lcd.textWidth(dots.c_str());
-  int start = 0;
-  while (start < (int)text.length()) {
-    String sub = text.substring(start);
-    if (lcd.textWidth(sub.c_str()) <= maxContentW) break;
-    size_t p = start;
-    utf8Next(text, p);
-    start = (int)p;
-  }
-  return dots + text.substring(start);
-}
-
-static void uiButton(int x, int y, int w, int h, const String &label, uint16_t bg, uint16_t fg) {
-  lcd.fillRect(x, y, w, h, bg);
-  lcd.drawRect(x, y, w, h, COL_UI_BORDER);
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextSize(1);
-  int tw = lcd.textWidth(label.c_str());
-  lcd.setTextColor(fg, bg);
-  lcd.setCursor(x + (w - tw) / 2, y + (h - 16) / 2 + 1);
-  lcd.print(label);
-}
-
-static void uiKV(int x, int y, int labelW, const String &label, const String &value,
-                 uint16_t valueColor, uint16_t bg) {
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextSize(1);
-  lcd.setTextWrap(false);
-  lcd.setTextColor(COL_UI_MUTED, bg);
-  lcd.setCursor(x, y);
-  lcd.print(label);
-  lcd.setTextColor(valueColor, bg);
-  lcd.setCursor(x + labelW, y);
-  lcd.print(uiClip(value, SCR_W - (x + labelW) - 10));
-}
-
-static bool uiCornerVisible() {
-  return uiMode == UI_NONE && !toastActive && !portalActive;
-}
-
-static void drawCornerButton() {
-  if (!uiCornerVisible()) return;
-  lcd.startWrite();
-  lcd.fillRect(UI_BTN_X, UI_BTN_Y, UI_BTN_W, UI_BTN_H, COL_UI_PANEL);
-  lcd.fillRect(UI_BTN_X, UI_BTN_Y + UI_BTN_H - 2, UI_BTN_W, 2, COL_UI_ACCENT);
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextSize(1);
-  lcd.setTextWrap(false);
-  String label = "WiFi 设置";
-  int tw = lcd.textWidth(label.c_str());
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-  lcd.setCursor(UI_BTN_X + (UI_BTN_W - tw) / 2, UI_BTN_Y + 7);
-  lcd.print(label);
-  lcd.endWrite();
-}
-
-static bool uiTileBlocked(int col, int row) {
-  if (uiMode != UI_NONE) return true;
-  int x = col * TILE, y = row * TILE;
-  if (toastActive && y < TOAST_H) return true;
-  if (uiCornerVisible() && x + TILE > UI_BTN_X && y < UI_BTN_H) return true;
-  return false;
-}
-
-// ---------------------------------------------------------------- idle screen
-static void uiDrawIdleStatus(bool full) {
-  lcd.startWrite();
-  uiFontReady();
-  if (full) {
-    lcd.fillScreen(COL_UI_BG);
-    lcd.fillRect(0, 0, SCR_W, 36, COL_UI_PANEL);
-    lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-    lcd.setCursor(12, 10);
-    lcd.print("DeskCast");
-    lcd.setCursor(13, 10);
-    lcd.print("DeskCast");
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_PANEL);
-    lcd.setCursor(92, 10);
-    lcd.print(FW_VERSION);
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-    lcd.setCursor(16, 204);
-    lcd.print("点右上角「WiFi 设置」切换网络/查看状态");
-    lcd.setCursor(16, 232);
-    lcd.print("长按 BOOT 2.5 秒可打开网页配网");
-    lcd.setCursor(16, 260);
-    lcd.print("WiFi 仅支持 2.4GHz");
-    drawCornerButton();
-  }
-  for (int i = 0; i < 4; i++) {
-    lcd.fillRect(8, 49 + i * 30, SCR_W - 16, 22, COL_UI_BG);
-  }
-  bool staUp = uiStaUp();
-  String hostLine = String(cfg.host) + ":" + String(cfg.port);
-  if (staUp) hostLine += wsConnected ? "  WS 已连接" : "  WS 连接中";
-  else hostLine += "  等待 WiFi";
-  uiKV(14, 52, 70, "时间", uiTimeText(true), COL_UI_TEXT, COL_UI_BG);
-  uiKV(14, 82, 70, "WiFi",
-       staUp ? String(cfg.ssid) + "  " + String(WiFi.RSSI()) + " dBm"
-             : String("未连接（") + cfg.ssid + "）",
-       staUp ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
-  uiKV(14, 112, 70, "IP", staUp ? WiFi.localIP().toString() : String("-"),
-       staUp ? COL_UI_ACCENT : COL_UI_MUTED, COL_UI_BG);
-  uiKV(14, 142, 70, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_MUTED, COL_UI_BG);
-  lcd.endWrite();
-}
-
-// --------------------------------------------------------------- status menu
-static void uiDrawStatusMenu() {
-  lcd.startWrite();
-  uiFontReady();
-  lcd.fillScreen(COL_UI_BG);
-  lcd.fillRect(0, 0, SCR_W, 38, COL_UI_PANEL);
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-  lcd.setCursor(14, 11);
-  lcd.print("设备状态");
-  String tm = uiTimeText(false);
-  int tw = lcd.textWidth(tm.c_str());
-  lcd.setTextColor(COL_UI_MUTED, COL_UI_PANEL);
-  lcd.setCursor(SCR_W - 14 - tw, 11);
-  lcd.print(tm);
-  bool staUp = uiStaUp();
-  String hostLine = String(cfg.host) + ":" + String(cfg.port) + "  WS " +
-                    (wsConnected ? "已连接" : (staUp ? "连接中" : "未连接"));
-  uiKV(14, 52, 70, "WiFi",
-       staUp ? String(cfg.ssid) + "  (" + String(WiFi.RSSI()) + " dBm)" : String("未连接"),
-       staUp ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
-  uiKV(14, 80, 70, "IP", staUp ? WiFi.localIP().toString() : String("-"),
-       staUp ? COL_UI_ACCENT : COL_UI_MUTED, COL_UI_BG);
-  uiKV(14, 108, 70, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
-  uiKV(14, 136, 70, "时间", uiTimeText(true), COL_UI_TEXT, COL_UI_BG);
-  uiKV(14, 164, 70, "固件",
-       String(FW_VERSION) + "  内存 " + String(ESP.getFreeHeap() / 1024) + "KB  触摸 " +
-       (touchCalibrated ? "已校准" : "未校准"),
-       COL_UI_TEXT, COL_UI_BG);
-  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-  lcd.setCursor(14, 194);
-  lcd.print("点下方按钮切换网络或重新校准触摸");
-  uiButton(12, 224, 224, 42, "切换 WiFi", COL_UI_BTN, COL_UI_TEXT);
-  uiButton(244, 224, 224, 42, "触摸校准", COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(12, 274, 456, 38, "关闭返回", COL_UI_PANEL2, COL_UI_TEXT);
-  lcd.endWrite();
-}
-
-// -------------------------------------------------------------- WiFi list UI
-static int wifiPages() {
-  if (wifiEntryCount <= 0) return 1;
-  return (wifiEntryCount + WIFI_ROWS_PER_PAGE - 1) / WIFI_ROWS_PER_PAGE;
-}
-
-static void uiRestoreWifiAfterScan();
-
-static void uiRestoreWifiAfterScan() {
-  if (uiMode == UI_WIFI_CONNECT || uiMode == UI_WIFI_RESULT || uiMode == UI_WIFI_PASS) return;
-  if (uiStaUp() || cfg.ssid[0] == 0) return;
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  WiFi.begin(cfg.ssid, cfg.pass);
-  Serial.println("[UI] reconnect saved WiFi after scan");
-}
-
-// Synchronous scan while STA is disconnected: the async path is unreliable
-// on this core when the connection/WS is active (long scan + dropped link).
-// The list screen is drawn first so the user sees "正在扫描" during the ~3s.
-static void uiStartWifiScan() {
-  wifiEntryCount = 0;
-  wifiListPage = 0;
-  wifiScanRunning = true;
-  wifiScanStartMs = millis();
-  drawWifiList();
-  if (WiFi.status() == WL_CONNECTED || wsStarted || deviceHttpActive) {
-    stopDeviceHttp();
-    ws.disconnect();
-    wsConnected = false;
-    wsStarted = false;
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-    unsigned long t0 = millis();
-    while (WiFi.status() == WL_CONNECTED && millis() - t0 < 200) delay(5);
-  }
-  WiFi.scanDelete();
-  Serial.println("[UI] WiFi scan started");
-  int16_t n = WiFi.scanNetworks(false, false, false, 150);
-  wifiEntryCount = 0;
-  if (n > 0) {
-    for (int i = 0; i < n; i++) {
-      String ssid = WiFi.SSID(i);
-      if (ssid.length() == 0) continue;
-      int8_t rssi = (int8_t)WiFi.RSSI(i);
-      uint8_t enc = (uint8_t)WiFi.encryptionType(i);
-      int found = -1;
-      for (int j = 0; j < wifiEntryCount; j++) {
-        if (wifiEntries[j].ssid == ssid) { found = j; break; }
-      }
-      if (found >= 0) {
-        if (rssi > wifiEntries[found].rssi) {
-          wifiEntries[found].rssi = rssi;
-          wifiEntries[found].enc = enc;
-        }
-        continue;
-      }
-      if (wifiEntryCount >= WIFI_SCAN_MAX) continue;
-      wifiEntries[wifiEntryCount].ssid = ssid;
-      wifiEntries[wifiEntryCount].rssi = rssi;
-      wifiEntries[wifiEntryCount].enc = enc;
-      wifiEntryCount++;
-    }
-    for (int i = 1; i < wifiEntryCount; i++) {
-      WifiEntry key = wifiEntries[i];
-      int j = i - 1;
-      while (j >= 0 && wifiEntries[j].rssi < key.rssi) {
-        wifiEntries[j + 1] = wifiEntries[j];
-        j--;
-      }
-      wifiEntries[j + 1] = key;
-    }
-  }
-  wifiScanRunning = false;
-  WiFi.scanDelete();
-  Serial.printf("[UI] WiFi scan done: raw=%d networks=%d (%lu ms)\n", n, wifiEntryCount,
-                (unsigned long)(millis() - wifiScanStartMs));
-  drawWifiList();
-  uiRestoreWifiAfterScan();
-}
-
-static void drawWifiList() {
-  lcd.startWrite();
-  uiFontReady();
-  lcd.fillScreen(COL_UI_BG);
-  lcd.fillRect(0, 0, SCR_W, 44, COL_UI_PANEL);
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-  lcd.setCursor(12, 12);
-  String title = "选择 WiFi";
-  if (wifiEntryCount > 0) title += "  " + String(wifiListPage + 1) + "/" + String(wifiPages());
-  lcd.print(title);
-  uiButton(324, 6, 70, 32, "刷新", COL_UI_BTN, COL_UI_TEXT);
-  uiButton(402, 6, 70, 32, "关闭", COL_UI_PANEL2, COL_UI_TEXT);
-
-  if (wifiScanRunning) {
-    lcd.setTextColor(COL_UI_ACCENT, COL_UI_BG);
-    lcd.setCursor(24, 126);
-    lcd.print("正在扫描 2.4G WiFi...");
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-    lcd.setCursor(24, 156);
-    lcd.print("请稍候（约 2-4 秒）");
-  } else if (wifiEntryCount == 0) {
-    lcd.setTextColor(COL_UI_WARN, COL_UI_BG);
-    lcd.setCursor(24, 126);
-    lcd.print("没有找到 2.4G WiFi");
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-    lcd.setCursor(24, 156);
-    lcd.print("点「刷新」重试，或「手动输入」");
-  } else {
-    bool connected = uiStaUp();
-    int start = wifiListPage * WIFI_ROWS_PER_PAGE;
-    for (int i = 0; i < WIFI_ROWS_PER_PAGE && start + i < wifiEntryCount; i++) {
-      int idx = start + i;
-      int y = 54 + i * 38;
-      bool cur = connected && wifiEntries[idx].ssid == String(cfg.ssid);
-      uint16_t bg = cur ? COL_UI_PANEL2 : COL_UI_PANEL;
-      lcd.fillRect(8, y, 34, 6, bg);
-      lcd.drawRect(8, y, 34, 6, cur ? COL_UI_OK : COL_UI_BORDER);
-      lcd.setTextColor(COL_UI_TEXT, bg);
-      lcd.setCursor(16, y + 9);
-      lcd.print(uiClip(wifiEntries[idx].ssid, 270));
-      lcd.setTextColor(COL_UI_MUTED, bg);
-      lcd.setCursor(300, y + 9);
-      lcd.print(String(wifiEntries[idx].rssi) + "dBm");
-      lcd.setTextColor(cur ? COL_UI_OK : COL_UI_MUTED, bg);
-      lcd.setCursor(402, y + 9);
-      lcd.print(cur ? "当前" : (wifiEntries[idx].enc == WIFI_AUTH_OPEN ? "开放" : "加密"));
-    }
-  }
-  uiButton(8, 284, 96, 32, "上一页", COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(108, 284, 96, 32, "下一页", COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(212, 284, 120, 32, "手动输入", COL_UI_BTN, COL_UI_TEXT);
-  uiButton(340, 284, 132, 32, "返回", COL_UI_PANEL2, COL_UI_TEXT);
-  lcd.endWrite();
-}
-
-// ------------------------------------------------------------ password keyboard
-static void uiDrawKeyLabel(int r, int c, bool withBg) {
-  int x = c * 48 + 1;
-  int y = KB_TOP + r * KB_ROW_H + 1;
-  const char *const (*rows)[10] = uiKbSymbols ? KB_SYMBOLS : KB_LETTERS;
-  String label = rows[r][c];
-  if (!uiKbSymbols && r < 3 && uiKbShift) label.toUpperCase();
-  if (withBg) {
-    lcd.fillRect(x, y, KB_KEY_H - 2, 4, COL_UI_BTN);
-    lcd.drawRect(x, y, KB_KEY_H - 2, 4, COL_UI_BORDER);
-  } else {
-    // Clear only the glyph area; key background/border stay untouched.
-    lcd.fillRect(x + 8, y + 7, 30, 20, COL_UI_BTN);
-  }
-  int tw = lcd.textWidth(label.c_str());
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_BTN);
-  lcd.setCursor(x + (46 - tw) / 2, y + (KB_KEY_H - 2 - 16) / 2 + 1);
-  lcd.print(label);
-}
-
-static void uiDrawKeyboardField() {
-  lcd.startWrite();
-  lcd.fillRect(8, 464, 30, 5, COL_UI_PANEL2);
-  lcd.drawRect(8, 464, 30, 5, COL_UI_BORDER);
-  String &target = uiKbForSsid ? uiSsid : uiPass;
-  String shown;
-  if (uiKbForSsid || uiPassShow) {
-    shown = target;
-  } else {
-    for (size_t i = 0; i < target.length(); i++) shown += '*';
-  }
-  shown += "|";
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL2);
-  lcd.setCursor(14, 45);
-  lcd.print(uiClipTail(shown, 448));
-  lcd.endWrite();
-}
-
-static void uiDrawKeyboardControls() {
-  uiButton(2, CTRL_Y, 68, CTRL_H, "取消", COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(72, CTRL_Y, 72, CTRL_H, uiKbSymbols ? "ABC" : "123",
-           uiKbSymbols ? COL_UI_BTN : COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(146, CTRL_Y, 72, CTRL_H, "Shift", uiKbShift ? COL_UI_OK : COL_UI_PANEL2,
-           uiKbShift ? COL_UI_BG : COL_UI_TEXT);
-  uiButton(220, CTRL_Y, 126, CTRL_H, "空格", COL_UI_BTN, COL_UI_TEXT);
-  uiButton(348, CTRL_Y, 62, CTRL_H, "删除", COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(412, CTRL_Y, 66, CTRL_H, "确定", COL_UI_ACCENT, COL_UI_BG);
-}
-
-static void drawKeyboard() {
-  uiFontReady();
-  lcd.startWrite();
-  lcd.fillScreen(COL_UI_BG);
-  lcd.fillRect(0, 0, SCR_W, 34, COL_UI_PANEL);
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-  lcd.setCursor(12, 9);
-  if (uiKbForSsid) lcd.print("输入 WiFi 名称");
-  else lcd.print(uiClip(String("密码: ") + uiSsid, 300));
-  if (!uiKbForSsid) uiButton(398, 4, 74, 26, uiPassShow ? "隐藏" : "显示", COL_UI_PANEL2, COL_UI_TEXT);
-  uiDrawKeyboardField();
-  for (int r = 0; r < 5; r++) {
-    for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, true);
-  }
-  uiDrawKeyboardControls();
-  lcd.endWrite();
-}
-
-// Shift changes only letter rows 0..2; 123/ABC changes every key label.
-static void uiRedrawKeyboardLayout() {
-  lcd.startWrite();
-  if (uiKbSymbols) {
-    for (int r = 0; r < 5; r++) {
-      for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, false);
-    }
-  } else {
-    for (int r = 0; r < 3; r++) {
-      for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, false);
-    }
-  }
-  uiButton(72, CTRL_Y, 72, CTRL_H, uiKbSymbols ? "ABC" : "123",
-           uiKbSymbols ? COL_UI_BTN : COL_UI_PANEL2, COL_UI_TEXT);
-  uiButton(146, CTRL_Y, 72, CTRL_H, "Shift", uiKbShift ? COL_UI_OK : COL_UI_PANEL2,
-           uiKbShift ? COL_UI_BG : COL_UI_TEXT);
-  lcd.endWrite();
-}
-
-static void uiRedrawKeyboardShowField() {
-  lcd.startWrite();
-  lcd.fillRect(396, 2, 80, 30, COL_UI_PANEL);
-  if (!uiKbForSsid) uiButton(398, 4, 74, 26, uiPassShow ? "隐藏" : "显示", COL_UI_PANEL2, COL_UI_TEXT);
-  uiDrawKeyboardField();
-  lcd.endWrite();
-}
-
-// -------------------------------------------------------------- connect screen
-static void uiDrawConnecting() {
-  lcd.startWrite();
-  uiFontReady();
-  lcd.fillScreen(COL_UI_BG);
-  lcd.fillRect(0, 0, SCR_W, 40, COL_UI_PANEL);
-  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
-  lcd.setCursor(14, 12);
-  lcd.print("连接 WiFi");
-  uiKV(14, 72, 70, "网络", uiSsid, COL_UI_TEXT, COL_UI_BG);
-  uiKV(14, 108, 70, "状态", "正在连接...", COL_UI_ACCENT, COL_UI_BG);
-  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-  lcd.setCursor(14, 184);
-  lcd.print("仅支持 2.4GHz WiFi，最多等待 15 秒");
-  uiButton(170, 244, 140, 46, "取消", COL_UI_PANEL2, COL_UI_TEXT);
-  uiConnLastSec = 0xFFFFFFFF;
-  lcd.endWrite();
-}
-
-static void uiDrawConnectingSec() {
-  lcd.startWrite();
-  uiFontReady();
-  lcd.fillRect(0, 139, SCR_W, 24, COL_UI_BG);
-  unsigned long sec = (millis() - wifiConnStartMs) / 1000;
-  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-  lcd.setCursor(14, 142);
-  lcd.print("已等待");
-  lcd.setTextColor(COL_UI_ACCENT, COL_UI_BG);
-  lcd.setCursor(84, 142);
-  lcd.print(String(sec) + " 秒...");
-  lcd.endWrite();
-}
-
-static void uiStartWifiConnect() {
-  Serial.printf("[UI] WiFi connect ssid=%s\n", uiSsid.c_str());
-  stopDeviceHttp();
-  ws.disconnect();
-  wsConnected = false;
-  wsStarted = false;
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  delay(30);
-  WiFi.begin(uiSsid.c_str(), uiPass.c_str());
-  wifiConnStartMs = millis();
-  uiMode = UI_WIFI_CONNECT;
-  uiConnLastSec = 0xFFFFFFFF;
-  uiDrawConnecting();
-  uiDrawConnectingSec();
-}
-
-// --------------------------------------------------------------- result screen
-static void uiFieldRow(int y, const String &label, const String &value, uint16_t vcol, bool erase) {
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextSize(1);
-  lcd.setTextWrap(false);
-  if (erase) lcd.fillRect(0, y - 3, SCR_W, 22, COL_UI_BG);
-  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-  lcd.setCursor(16, y);
-  lcd.print(label);
-  lcd.setTextColor(vcol, COL_UI_BG);
-  lcd.setCursor(88, y);
-  lcd.print(uiClip(value, SCR_W - 88 - 12));
-}
-
-static void uiDrawResultDynamic() {
-  lcd.startWrite();
-  bool staUp = uiStaUp();
-  String hostLine = String(cfg.host) + ":" + String(cfg.port) + "  WS " +
-                    (wsConnected ? "已连接" : (staUp ? "连接中" : "未连接"));
-  uiFieldRow(152, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_WARN, true);
-  uiFieldRow(182, "时间", uiTimeText(true), COL_UI_TEXT, true);
-  lcd.endWrite();
-}
-
-static void uiDrawResult() {
-  lcd.startWrite();
-  uiFontReady();
-  lcd.fillScreen(COL_UI_BG);
-  lcd.fillRect(0, 0, SCR_W, 44, COL_UI_PANEL);
-  lcd.setTextColor(uiResultSuccess ? COL_UI_OK : COL_UI_ERR, COL_UI_PANEL);
-  lcd.setCursor(16, 13);
-  lcd.print(uiResultSuccess ? "WiFi 已连接" : "WiFi 连接失败");
-  if (uiResultSuccess) {
-    bool staUp = uiStaUp();
-    uiFieldRow(62, "网络", uiSsid, COL_UI_TEXT, false);
-    uiFieldRow(92, "IP", staUp ? WiFi.localIP().toString() : String("-"), COL_UI_ACCENT, false);
-    uiFieldRow(122, "信号", staUp ? String(WiFi.RSSI()) + " dBm" : String("-"), COL_UI_TEXT, false);
-    lcd.setFont(&fonts::efontCN_16);
-    lcd.setTextSize(1);
-    lcd.setTextWrap(false);
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-    lcd.setCursor(16, 218);
-    lcd.print(String("固件 ") + FW_VERSION + " · 点「完成」返回投屏");
-    uiButton(130, 248, 220, 46, "完成", COL_UI_ACCENT, COL_UI_BG);
-    uiDrawResultDynamic();
-    uiResultLastSec = 0xFFFFFFFF;
-  } else {
-    uiFieldRow(62, "网络", uiSsid, COL_UI_TEXT, false);
-    lcd.setFont(&fonts::efontCN_16);
-    lcd.setTextSize(1);
-    lcd.setTextWrap(false);
-    lcd.setTextColor(COL_UI_ERR, COL_UI_BG);
-    lcd.setCursor(16, 104);
-    lcd.print(uiClip(uiResultMsg, 448));
-    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
-    lcd.setCursor(16, 158);
-    lcd.print("旧网络配置保持不变，关闭后会自动重试旧网络");
-    lcd.setCursor(16, 190);
-    lcd.print(String("固件 ") + FW_VERSION);
-    uiButton(12, 246, 140, 44, "重试", COL_UI_ACCENT, COL_UI_BG);
-    uiButton(168, 246, 144, 44, "其他 WiFi", COL_UI_BTN, COL_UI_TEXT);
-    uiButton(328, 246, 140, 44, "关闭", COL_UI_PANEL2, COL_UI_TEXT);
-  }
-  lcd.endWrite();
-}
-
-static void uiClose() {
-  uiMode = UI_NONE;
-  uiIdleShown = false;
-  wifiScanRunning = false;
-  WiFi.scanDelete();
-  Serial.println("[UI] closed");
-  if (wsConnected) {
-    requestRefreshRect(0, 0, SCR_W, SCR_H);
-    drawCornerButton();
-  } else if (!wifiScanRunning && !uiStaUp() && cfg.ssid[0]) {
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-    WiFi.begin(cfg.ssid, cfg.pass);
-    Serial.println("[UI] reconnect saved WiFi");
-  }
-}
-
-// ------------------------------------------------------------------ tap routes
-static void uiHandleStatusTap(int tx, int ty) {
-  if (uiHit(tx, ty, 12, 224, 224, 42)) {
-    uiMode = UI_WIFI_LIST;
-    uiStartWifiScan();
-  } else if (uiHit(tx, ty, 244, 224, 224, 42)) {
-    uiMode = UI_NONE;
-    uiIdleShown = false;
-    requestTouchCalibration = true;
-    Serial.println("[UI] touch calibration requested");
-  } else if (uiHit(tx, ty, 12, 274, 456, 38)) {
-    uiClose();
-  }
-}
-
-static void uiOpenWifiPassword() {
-  uiPass = "";
-  uiPassShow = false;
-  uiKbForSsid = false;
-  uiKbShift = false;
-  uiKbSymbols = false;
-  uiMode = UI_WIFI_PASS;
-  drawKeyboard();
-}
-
-static void uiHandleWifiListTap(int tx, int ty) {
-  if (uiHit(tx, ty, 324, 6, 70, 32)) {
-    uiStartWifiScan();
-    return;
-  }
-  if (uiHit(tx, ty, 402, 6, 70, 32)) {
-    uiClose();
-    return;
-  }
-  if (wifiScanRunning) {
-    if (uiHit(tx, ty, 340, 284, 132, 32)) uiClose();
-    return;
-  }
-  if (uiHit(tx, ty, 8, 284, 96, 32)) {
-    if (wifiListPage > 0) wifiListPage--;
-    drawWifiList();
-    return;
-  }
-  if (uiHit(tx, ty, 108, 284, 96, 32)) {
-    if (wifiListPage + 1 < wifiPages()) wifiListPage++;
-    drawWifiList();
-    return;
-  }
-  if (uiHit(tx, ty, 212, 284, 120, 32)) {
-    uiSsid = "";
-    uiKbForSsid = true;
-    uiKbShift = false;
-    uiKbSymbols = false;
-    uiMode = UI_WIFI_PASS;
-    drawKeyboard();
-    return;
-  }
-  if (uiHit(tx, ty, 340, 284, 132, 32)) {
-    uiClose();
-    return;
-  }
-  int start = wifiListPage * WIFI_ROWS_PER_PAGE;
-  for (int i = 0; i < WIFI_ROWS_PER_PAGE && start + i < wifiEntryCount; i++) {
-    int y = 54 + i * 38;
-    if (uiHit(tx, ty, 8, y, 464, 34)) {
-      uiSsid = wifiEntries[start + i].ssid;
-      Serial.printf("[UI] WiFi selected ssid=%s\n", uiSsid.c_str());
-      if (wifiEntries[start + i].enc == WIFI_AUTH_OPEN) {
-        uiPass = "";
-        uiStartWifiConnect();
-      } else {
-        uiOpenWifiPassword();
-      }
-      return;
-    }
-  }
-}
-
-static void uiHandleKeyboardTap(int tx, int ty) {
-  String &target = uiKbForSsid ? uiSsid : uiPass;
-  size_t maxLen = uiKbForSsid ? 32 : 63;
-  if (!uiKbForSsid && uiHit(tx, ty, 398, 4, 74, 26)) {
-    uiPassShow = !uiPassShow;
-    uiRedrawKeyboardShowField();
-    return;
-  }
-  if (uiHit(tx, ty, 2, CTRL_Y, 68, CTRL_H)) {
-    uiMode = UI_WIFI_LIST;
-    drawWifiList();
-    return;
-  }
-  if (uiHit(tx, ty, 72, CTRL_Y, 72, CTRL_H)) {
-    uiKbSymbols = !uiKbSymbols;
-    uiRedrawKeyboardLayout();
-    return;
-  }
-  if (uiHit(tx, ty, 146, CTRL_Y, 72, CTRL_H)) {
-    uiKbShift = !uiKbShift;
-    uiRedrawKeyboardLayout();
-    return;
-  }
-  if (uiHit(tx, ty, 220, CTRL_Y, 126, CTRL_H)) {
-    if (target.length() < maxLen) target += " ";
-    uiDrawKeyboardField();
-    return;
-  }
-  if (uiHit(tx, ty, 348, CTRL_Y, 62, CTRL_H)) {
-    if (target.length() > 0) target.remove(target.length() - 1);
-    uiDrawKeyboardField();
-    return;
-  }
-  if (uiHit(tx, ty, 412, CTRL_Y, 66, CTRL_H)) {
-    if (uiKbForSsid) {
-      uiSsid.trim();
-      if (uiSsid.length() == 0) return;
-      uiOpenWifiPassword();
-    } else {
-      uiStartWifiConnect();
-    }
-    return;
-  }
-  if (ty >= KB_TOP && ty < KB_TOP + 5 * KB_ROW_H) {
-    int r = (ty - KB_TOP) / KB_ROW_H;
-    int c = tx / 48;
-    if (r < 0 || r >= 5 || c < 0 || c >= 10) return;
-    const char *const (*rows)[10] = uiKbSymbols ? KB_SYMBOLS : KB_LETTERS;
-    String k = rows[r][c];
-    if (!uiKbSymbols && r < 3 && uiKbShift) k.toUpperCase();
-    if (target.length() + k.length() <= maxLen) {
-      target += k;
-      uiDrawKeyboardField();
-    }
-  }
-}
-
-static void uiHandleConnectTap(int tx, int ty) {
-  if (uiHit(tx, ty, 170, 244, 140, 46)) {
-    WiFi.disconnect();
-    Serial.println("[UI] WiFi connect cancelled");
-    uiMode = UI_WIFI_LIST;
-    uiStartWifiScan();
-  }
-}
-
-static void uiHandleResultTap(int tx, int ty) {
-  if (uiResultSuccess) {
-    if (uiHit(tx, ty, 130, 248, 220, 46)) uiClose();
-    return;
-  }
-  if (uiHit(tx, ty, 12, 246, 140, 44)) {
-    Serial.println("[UI] WiFi retry");
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-    WiFi.begin(uiSsid.c_str(), uiPass.c_str());
-    wifiConnStartMs = millis();
-    uiMode = UI_WIFI_CONNECT;
-    uiDrawConnecting();
-    uiDrawConnectingSec();
-  } else if (uiHit(tx, ty, 168, 246, 144, 44)) {
-    uiMode = UI_WIFI_LIST;
-    uiStartWifiScan();
-  } else if (uiHit(tx, ty, 328, 246, 140, 44)) {
-    uiClose();
-  }
-}
-
-static void uiHandleTap(int tx, int ty) {
-  if (uiMode == UI_STATUS) uiHandleStatusTap(tx, ty);
-  else if (uiMode == UI_WIFI_LIST) uiHandleWifiListTap(tx, ty);
-  else if (uiMode == UI_WIFI_PASS) uiHandleKeyboardTap(tx, ty);
-  else if (uiMode == UI_WIFI_CONNECT) uiHandleConnectTap(tx, ty);
-  else if (uiMode == UI_WIFI_RESULT) uiHandleResultTap(tx, ty);
-}
-
-static void handleTouchTap(int tx, int ty) {
-  if (uiMode != UI_NONE) {
-    uiHandleTap(tx, ty);
-    return;
-  }
-  if (toastActive) {
-    dismissToast("dismissed");
-    return;
-  }
-  if (uiCornerVisible() && uiHit(tx, ty, UI_BTN_X - 28, UI_BTN_Y, UI_BTN_W + 28, UI_BTN_H + 20)) {
-    Serial.println("[UI] open status menu");
-    uiMode = UI_STATUS;
-    uiIdleShown = false;
-    uiDrawStatusMenu();
-  }
-}
-
-static void handleTouchTapTimed(int tx, int ty) {
-  unsigned long t0 = millis();
-  handleTouchTap(tx, ty);
-  unsigned long dt = millis() - t0;
-  if (dt >= 5) Serial.printf("[UI] redraw %lu ms\n", dt);
-}
-
-// ---------------------------------------------------------------- periodic UI
-static void uiTick(unsigned long now, bool staUp) {
-  if (uiMode == UI_WIFI_CONNECT) {
-    if (staUp) {
-      saveWifiConfig(uiSsid, uiPass);
-      Serial.printf("[UI] WiFi connected ssid=%s ip=%s\n", uiSsid.c_str(),
-                    WiFi.localIP().toString().c_str());
-      uiResultSuccess = true;
-      uiResultMsg = "";
-      uiMode = UI_WIFI_RESULT;
-      uiResultUntilMs = now + 5000;
-      uiDrawResult();
-    } else if (now - wifiConnStartMs > 15000) {
-      WiFi.disconnect();
-      Serial.println("[UI] WiFi connect timeout");
-      uiResultSuccess = false;
-      uiResultMsg = "连接超时：检查密码或信号（仅支持 2.4GHz）";
-      uiMode = UI_WIFI_RESULT;
-      uiDrawResult();
-    } else {
-      unsigned long sec = (now - wifiConnStartMs) / 1000;
-      if (sec != uiConnLastSec) {
-        uiConnLastSec = sec;
-        uiDrawConnectingSec();
-      }
-    }
-  } else if (uiMode == UI_WIFI_RESULT) {
-    if (uiResultSuccess) {
-      unsigned long sec = now / 1000;
-      if (sec != uiResultLastSec) {
-        uiResultLastSec = sec;
-        uiDrawResultDynamic();
-      }
-      if ((long)(now - uiResultUntilMs) >= 0) uiClose();
-    }
-  } else if (uiMode == UI_NONE) {
-    bool idle = !portalActive && !toastActive && !wsConnected;
-    if (idle) {
-      if (!uiIdleShown) {
-        uiDrawIdleStatus(true);
-        uiIdleShown = true;
-        uiIdleSecond = now / 1000;
-      } else if (now / 1000 != uiIdleSecond) {
-        uiIdleSecond = now / 1000;
-        uiDrawIdleStatus(false);
-      }
-    } else {
-      uiIdleShown = false;
-    }
-  }
 }
 
 static void showToast(const char *id, const char *app, const char *title,
@@ -1585,58 +811,19 @@ static void dismissToast(const char *action) {
     requestRefreshRect(0, 0, SCR_W, TOAST_H);
   }
   Serial.printf("[DEV] toast dismissed (%s)\n", action);
-  drawCornerButton();
-}
-
-// ============================================================ touch
-// Calibration: LovyanGFX draws 4 corner markers; tap them in order. The 8
-// uint16 values are stored in NVS ("deskcast"/"tcal") and restored on boot.
-static void loadTouchCalibration() {
-  uint16_t params[8] = {0};
-  prefs.begin("deskcast", true);
-  size_t len = prefs.getBytes("tcal", params, sizeof(params));
-  prefs.end();
-  if (len == sizeof(params)) {
-    lcd.setTouchCalibrate(params);
-    touchCalibrated = true;
-    Serial.println("[TOUCH] calibration loaded from NVS");
-  } else {
-    Serial.println("[TOUCH] not calibrated yet (use Web '触摸校准' or serial 'cal')");
-  }
-}
-
-static void runTouchCalibration() {
-  uint16_t params[8] = {0};
-  Serial.println("[TOUCH] calibration start: tap the 4 markers");
-  lcd.fillScreen(TFT_BLACK);
-  lcd.setTextWrap(false);
-  lcd.setFont(&fonts::efontCN_16);
-  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-  lcd.setCursor(8, 4);
-  lcd.print("触摸校准：依次点四个角点");
-  lcd.setCursor(8, 24);
-  lcd.print("按箭头提示点完自动保存");
-  lcd.calibrateTouch(params, TFT_WHITE, TFT_BLACK, 20);
-  prefs.begin("deskcast", false);
-  prefs.putBytes("tcal", params, sizeof(params));
-  prefs.end();
-  lcd.setTouchCalibrate(params);
-  touchCalibrated = true;
-  Serial.printf("[TOUCH] calibration saved: %u %u %u %u %u %u %u %u\n",
-                params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
-  if (wsConnected) requestRefreshRect(0, 0, SCR_W, SCR_H);
-  else drawStatus("Touch OK", "calibrated");
-  uiIdleShown = false;
-  drawCornerButton();
 }
 
 // ============================================================ tiles / ws
+// 瓦片帧处理：把同一行连续的瓦片合并成一次宽 pushImage（减少 SPI 窗口命令）。
+// 注意 runBuf 必须按“行优先”交错拷贝，否则宽图会错位/花屏。
 static void handleTiles(const uint8_t *p, size_t len) {
   if (len < 8 || p[0] != 0x01) return;
   if (p[1] != 0) return;  // fmt 0 = RGB565
   uint16_t seq = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
   uint16_t cnt = (uint16_t)p[4] | ((uint16_t)p[5] << 8);
   size_t off = 8;
+  int runRow = -1, runCol = -1, runLen = 0;
+  lcd.startWrite();
   for (uint16_t i = 0; i < cnt; i++) {
     if (off + 2 + (size_t)TILE * TILE * 2 > len) break;
     uint16_t idx = (uint16_t)p[off] | ((uint16_t)p[off + 1] << 8);
@@ -1647,32 +834,65 @@ static void handleTiles(const uint8_t *p, size_t len) {
     }
     int row = idx / COLS;
     int col = idx % COLS;
-    if (uiTileBlocked(col, row)) {
+    if (toastActive && row * TILE < TOAST_H) {
       off += (size_t)TILE * TILE * 2;
       rxTiles++;
       continue;
     }
-    memcpy(tileBuf, p + off, TILE * TILE * 2);
+    bool contiguous = runLen > 0 && row == runRow && col == runCol + runLen && runLen < MAX_RUN_TILES;
+    if (!contiguous) {
+      if (runLen > 0) {
+        int w = runLen * TILE;
+        for (int r = 0; r < TILE; r++) {
+          memcpy(runBuf + r * w, stageBuf + r * STAGE_STRIDE, w * 2);
+        }
+        lcd.pushImage(runCol * TILE, runRow * TILE, w, TILE,
+                      (const lgfx::rgb565_t *)runBuf);
+      }
+      runRow = row;
+      runCol = col;
+      runLen = 0;
+    }
+    // 按固定行跨度 STAGE_STRIDE 写入第 runLen 块瓦片：每行 16 像素放在
+    // 该行偏移 runLen*16 处；run 结束时再紧凑拷贝成实际宽度的图。
+    {
+      const uint16_t *src = (const uint16_t *)(p + off);
+      for (int r = 0; r < TILE; r++) {
+        memcpy(stageBuf + r * STAGE_STRIDE + runLen * TILE, src + r * TILE, TILE * 2);
+      }
+    }
     off += (size_t)TILE * TILE * 2;
-    lcd.pushImage(col * TILE, row * TILE, TILE, TILE, (const lgfx::rgb565_t *)tileBuf);
+    runLen++;
     rxTiles++;
+    if (runLen == MAX_RUN_TILES) {
+      int w = runLen * TILE;
+      for (int r = 0; r < TILE; r++) {
+        memcpy(runBuf + r * w, stageBuf + r * STAGE_STRIDE, w * 2);
+      }
+      lcd.pushImage(runCol * TILE, runRow * TILE, w, TILE,
+                    (const lgfx::rgb565_t *)runBuf);
+      runLen = 0;
+    }
   }
+  if (runLen > 0) {
+    int w = runLen * TILE;
+    for (int r = 0; r < TILE; r++) {
+      memcpy(runBuf + r * w, stageBuf + r * STAGE_STRIDE, w * 2);
+    }
+    lcd.pushImage(runCol * TILE, runRow * TILE, w, TILE,
+                  (const lgfx::rgb565_t *)runBuf);
+  }
+  lcd.endWrite();
   lastSeq = seq;
   rxMsgs++;
 }
 
+// 文本 JSON 消息：notify 弹窗、cmd 指令等。
 static void handleText(const uint8_t *payload, size_t length) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, (const char *)payload, length);
   if (!err && strcmp(doc["type"] | "", "notify") == 0) {
     const char *id = doc["id"] | "";
-    if (uiMode != UI_NONE) {
-      char busyAck[96];
-      snprintf(busyAck, sizeof(busyAck), "{\"type\":\"notify_ack\",\"id\":\"%s\",\"action\":\"busy\"}", id);
-      ws.sendTXT(busyAck);
-      Serial.println("[UI] notify ignored while UI open");
-      return;
-    }
     const char *app = doc["app"] | "DeskCast";
     const char *title = doc["title"] | "";
     const char *body = doc["body"] | "";
@@ -1684,10 +904,6 @@ static void handleText(const uint8_t *payload, size_t length) {
     char ack[96];
     snprintf(ack, sizeof(ack), "{\"type\":\"notify_ack\",\"id\":\"%s\",\"action\":\"shown\"}", toastId);
     ws.sendTXT(ack);
-  } else if (!err && strcmp(doc["type"] | "", "cmd") == 0) {
-    const char *name = doc["name"] | "";
-    Serial.printf("[DEV] cmd %s\n", name);
-    if (strcmp(name, "touch_cal") == 0) requestTouchCalibration = true;
   } else {
     Serial.printf("[DEV] TEXT %.*s\n", (int)length, (char *)payload);
   }
@@ -1704,14 +920,22 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
              SCR_W, SCR_H, (unsigned)ESP.getFreeHeap(), WiFi.RSSI(), ip[0], ip[1], ip[2], ip[3]);
     ws.sendTXT(hello);
     Serial.printf("[DEV] WS connected hello=%s\n", hello);
-    drawCornerButton();
   } else if (type == WStype_DISCONNECTED) {
     wsConnected = false;
     toastActive = false;
-    uiIdleShown = false;
     Serial.println("[DEV] WS disconnected");
   } else if (type == WStype_BIN) {
-    handleTiles(payload, length);
+    // 二进制帧 type=0x03 是视频模式整帧 JPEG；type=0x01 是 RGB565 瓦片。
+    if (length > 4 && payload[0] == 0x03) {
+      // Video mode: JPEG frame [0x03, fmt=0, u16 seq] + JPEG bytes (<= ~14.8 KB).
+      if (!toastActive) {
+        lcd.drawJpg(payload + 4, length - 4, 0, 0, SCR_W, SCR_H);
+        lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
+        rxMsgs++;
+      }
+    } else {
+      handleTiles(payload, length);
+    }
     if (rxMsgs <= 3 || rxMsgs % 200 == 0) {
       Serial.printf("[DEV] BIN len=%u tiles=%u msgs=%u seq=%u heap=%u\n",
                     (unsigned)length, (unsigned)rxTiles, (unsigned)rxMsgs, (unsigned)lastSeq,
@@ -1730,21 +954,9 @@ static void handleSerialCommand(const String &cmd) {
     if (!portalActive) startPortal();
   } else if (cmd == "reboot") {
     ESP.restart();
-  } else if (cmd == "cal") {
-    requestTouchCalibration = true;
-    Serial.println("[TOUCH] calibration requested");
-  } else if (cmd == "time") {
-    Serial.printf("[UI] time=%s touch=%d ui=%d\n", uiTimeText(true).c_str(),
-                  touchCalibrated ? 1 : 0, (int)uiMode);
-  } else if (cmd.startsWith("tap ")) {
-    int x = 0, y = 0;
-    if (sscanf(cmd.c_str() + 4, "%d %d", &x, &y) == 2) {
-      Serial.printf("[TOUCH] sim tap x=%d y=%d\n", x, y);
-      handleTouchTapTimed(x, y);
-    }
   } else if (cmd == "status") {
-    Serial.printf("[DEV] status wifi=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u\n",
-                  WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+    Serial.printf("[DEV] status wifi=%d ps=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u\n",
+                  WiFi.status(), (int)WiFi.getSleep(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
                   (unsigned)ESP.getFreeHeap(), wsConnected ? 1 : 0, portalActive ? 1 : 0,
                   (unsigned)rxTiles);
   } else if (cmd.length()) {
@@ -1752,6 +964,7 @@ static void handleSerialCommand(const String &cmd) {
   }
 }
 
+// 开机：初始化屏幕、读取 NVS 配置、连接 WiFi，然后启动 WS 和设备 HTTP。
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -1764,7 +977,6 @@ void setup() {
   lcd.init();
   lcd.setRotation(1);
   lcd.setColorDepth(16);
-  loadTouchCalibration();
 
   // AP SSID suffix from MAC (last two bytes)
   uint64_t chipid = ESP.getEfuseMac();
@@ -1778,6 +990,7 @@ void setup() {
   if (cfg.ssid[0]) {
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
     WiFi.begin(cfg.ssid, cfg.pass);
     unsigned long t0 = millis();
     Serial.printf("[DEV] connecting to %s", cfg.ssid);
@@ -1801,11 +1014,11 @@ void setup() {
     Serial.println("[DEV] WiFi not connected; hold BOOT 2.5s to open setup portal");
     drawStatus(cfg.ssid[0] ? "WiFi FAIL" : "WiFi setup", "hold BOOT 2.5s");
   }
-  drawCornerButton();
 }
 
+// 主循环：串口命令、配网门户、设备 HTTP、WiFi/WS、BOOT 按键与通知超时。
 void loop() {
-  // --- serial debug commands ---
+  // --- 串口调试命令（status / portal / reboot）---
   static String serialCmd;
   while (Serial.available()) {
     char ch = (char)Serial.read();
@@ -1820,35 +1033,42 @@ void loop() {
 
   unsigned long now = millis();  // read after serial commands so unsigned diffs never underflow
 
-  // --- setup portal housekeeping ---
+  // --- 配网门户处理：连接状态机、15 秒超时、成功后保留 1.8 秒再关热点 ---
   if (portalActive) {
     dnsServer.processNextRequest();
     portalServer.handleClient();
 
     if (portalState == 1) {  // connecting to STA after /save
       if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0) {
+        saveConfig(pendingSsid, pendingPass, pendingHost, pendingPort, pendingName);
         portalState = 3;
-        Serial.printf("[PORTAL] WiFi OK ip=%s rssi=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-        closePortal();
+        portalConnectedMs = millis();
+        Serial.printf("[PORTAL] WiFi OK ip=%s rssi=%d saved to NVS ssid=%s host=%s:%u\n",
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI(), cfg.ssid, cfg.host, cfg.port);
         drawStatus("WiFi OK", WiFi.localIP().toString().c_str());
-        delay(200);
-        startWs();
       } else if (millis() - portalConnectMs > 15000) {
         portalState = 2;
-        portalError = "连接超时：请检查 WiFi 密码或信号（仅支持 2.4GHz）";
+        portalError = "连接超时：请检查 WiFi 密码或信号（仅支持 2.4GHz）；旧配置保持不变";
         WiFi.disconnect();
         Serial.println("[PORTAL] STA connect timeout");
       }
+    } else if (portalState == 3 && portalActive) {
+      // Keep the AP + portal page alive briefly so the phone can poll /status
+      // and show "WiFi 已连接 / IP" before the hotspot disappears.
+      if (WiFi.status() != WL_CONNECTED) {
+        portalState = 2;
+        portalError = "WiFi 连接中断，请重试";
+      } else if (millis() - portalConnectedMs > 1800) {
+        closePortal();
+      }
     } else if (portalState != 1 && portalActive && (millis() - portalStartMs > 600000)) {
-      // Safety: don't leave the setup AP on forever. Exit and ask host to repaint.
+      // Safety: don't leave the setup AP on forever.
       Serial.println("[PORTAL] idle timeout, closing AP");
       closePortal();
-      if (wsConnected) requestRefreshRect(0, 0, SCR_W, SCR_H);
-      else if (WiFi.status() == WL_CONNECTED) startWs();
     }
   }
 
-  // --- device HTTP server (config + OTA) ---
+  // --- device HTTP server (config/reboot/OTA) ---
   if (deviceHttpActive) deviceHttp.handleClient();
   if (requestWsReconnect) {
     requestWsReconnect = false;
@@ -1858,44 +1078,25 @@ void loop() {
     startWs();
     Serial.printf("[DEV] WS reconnect -> %s:%u\n", cfg.host, cfg.port);
   }
-
-  // --- touch calibration request (from Web console cmd or serial "cal") ---
-  if (requestTouchCalibration) {
-    requestTouchCalibration = false;
-    runTouchCalibration();
+  if (rebootAtMs && (long)(millis() - rebootAtMs) >= 0) {
+    rebootAtMs = 0;
+    Serial.println("[DEV] rebooting now");
+    ESP.restart();
   }
 
-  // --- touch input: tap dismisses an active toast ---
-  static bool touchDown = false;
-  static unsigned long lastTouchPollMs = 0;
-  if (!portalActive && now - lastTouchPollMs >= 15) {
-    lastTouchPollMs = now;
-    int32_t tx = 0, ty = 0;
-    bool pressed = lcd.getTouch(&tx, &ty) > 0;
-    if (pressed && !touchDown) {
-      touchDown = true;
-      Serial.printf("[TOUCH] tap x=%d y=%d\n", (int)tx, (int)ty);
-      handleTouchTapTimed((int)tx, (int)ty);
-    } else if (!pressed && touchDown) {
-      touchDown = false;
-    }
-  }
-
-  // --- WiFi state / websocket ---
+  // --- WiFi 状态维护 + WebSocket 主循环（断线每 10 秒重试 STA）---
   static bool staWasUp = false;
   static unsigned long lastStaRetryMs = 0;
   bool staUp = (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0);
   if (staUp) {
     if (!staWasUp) {
       staWasUp = true;
-      uiIdleShown = false;
-      Serial.printf("[DEV] WiFi OK ip=%s rssi=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-      configTime(8 * 3600, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org");
+      WiFi.setSleep(false);
+      esp_wifi_set_ps(WIFI_PS_NONE);
+      Serial.printf("[DEV] WiFi OK ip=%s rssi=%d ps=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI(), (int)WiFi.getSleep());
       if (!portalActive && !wsStarted && cfg.host[0]) {
-        if (uiMode == UI_NONE) {
-          drawStatus("WiFi OK", WiFi.localIP().toString().c_str());
-          delay(200);
-        }
+        drawStatus("WiFi OK", WiFi.localIP().toString().c_str());
+        delay(200);
         startWs();
         startDeviceHttp();
       }
@@ -1912,17 +1113,18 @@ void loop() {
         wsStarted = false;
       }
     }
-    if (!portalActive && uiMode == UI_NONE && !wifiScanRunning && cfg.ssid[0] && now - lastStaRetryMs > 10000) {
+    if (!portalActive && cfg.ssid[0] && now - lastStaRetryMs > 10000) {
       lastStaRetryMs = now;
       Serial.printf("[DEV] WiFi retry %s\n", cfg.ssid);
       WiFi.mode(WIFI_STA);
       WiFi.disconnect();
+      WiFi.setSleep(false);
+      esp_wifi_set_ps(WIFI_PS_NONE);
       WiFi.begin(cfg.ssid, cfg.pass);
     }
   }
-  uiTick(now, staUp);
 
-  // --- BOOT key: short = dismiss toast, long (2.5s) = open setup portal ---
+  // --- BOOT 键：短按关闭通知浮层，长按 2.5 秒进入 BOOT 配网热点 ---
   static bool bootWasDown = false;
   static bool bootLongDone = false;
   static unsigned long bootDownMs = 0;

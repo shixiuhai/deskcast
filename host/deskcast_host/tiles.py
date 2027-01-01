@@ -13,8 +13,10 @@ Wire format (see docs/requirements.md §P-03):
         u16 tile_index     (row * COLS + col)
         u8[16*16*2] RGB565 (little-endian)
 
-A full 480x320 frame is 30x20 = 600 tiles; the sender batches at most 8
-tiles per WebSocket message (<= ~4.1 KB) to keep ESP32 heap usage bounded.
+A full 480x320 frame is 30x20 = 600 tiles. Tiles are ordered in row-major
+runs (same row, contiguous columns) inside each WebSocket message; the
+device coalesces a run into one wide pushImage call. At most 16 tiles
+(~8.2 KB) per message, well under the ESP32 WebSocket 15 KB frame limit.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ from PIL import Image
 W, H, TILE = 480, 320, 16
 COLS, ROWS = W // TILE, H // TILE
 ALL_TILES = list(range(COLS * ROWS))
-MAX_TILES_PER_MSG = 8
+MAX_TILES_PER_MSG = 16
 
 
 def to565(img: Image.Image) -> np.ndarray:
@@ -46,6 +48,42 @@ def tile_diff(prev: np.ndarray | None, cur: np.ndarray) -> list[int]:
     diff = prev != cur
     tile_changed = diff.reshape(ROWS, TILE, COLS, TILE).any(axis=(1, 3))
     return np.flatnonzero(tile_changed.ravel()).tolist()
+
+
+def pack_tiles(tiles: list[int], max_tiles: int = MAX_TILES_PER_MSG) -> list[list[int]]:
+    """Order changed tiles into row-major contiguous runs and batch them.
+
+    A run is consecutive columns in the same tile row (max `max_tiles` wide).
+    Multiple runs from small diffs are packed together while the batch stays
+    <= `max_tiles`; full-frame keyframes therefore become 40 batches of
+    16/14 tiles per row (one wide pushImage per batch on the device).
+    """
+    uniq = sorted(set(int(t) for t in tiles if 0 <= int(t) < COLS * ROWS))
+    if not uniq:
+        return []
+    runs: list[list[int]] = []
+    cur: list[int] = []
+    prev_row = prev_col = -1
+    for idx in uniq:
+        row, col = divmod(idx, COLS)
+        contiguous = cur and row == prev_row and col == prev_col + 1 and len(cur) < max_tiles
+        if not contiguous and cur:
+            runs.append(cur)
+            cur = []
+        cur.append(idx)
+        prev_row, prev_col = row, col
+    if cur:
+        runs.append(cur)
+    batches: list[list[int]] = []
+    batch: list[int] = []
+    for run in runs:
+        if batch and len(batch) + len(run) > max_tiles:
+            batches.append(batch)
+            batch = []
+        batch.extend(run)
+    if batch:
+        batches.append(batch)
+    return batches
 
 
 def rect_tiles(x: int, y: int, w: int, h: int) -> list[int]:

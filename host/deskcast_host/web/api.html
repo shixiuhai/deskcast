@@ -42,10 +42,11 @@
         <tr><td>POST</td><td><code class="inline">/api/notify</code></td><td><a href="#notify">推送通知到设备</a></td></tr>
         <tr><td>GET</td><td><code class="inline">/api/notifications</code></td><td>最近 50 条通知历史</td></tr>
         <tr><td>POST</td><td><code class="inline">/api/source</code></td><td><a href="#source">切换投屏源</a></td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/encoding</code></td><td>切换瓦片 / JPEG 视频模式</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/monitors</code> · <code class="inline">/api/windows</code></td><td>枚举显示器 / 窗口</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/screenshot</code> · <code class="inline">/api/preview</code></td><td>显示器截图 / 480×320 输出预览</td></tr>
         <tr><td>POST</td><td><code class="inline">/api/device/connect</code></td><td><a href="#device-connect">配置 ESP32 回连地址</a></td></tr>
-        <tr><td>POST</td><td><code class="inline">/api/device/calibrate</code></td><td>让设备进入 4 点触摸校准</td></tr>
+        <tr><td>GET / POST</td><td><code class="inline">/api/device/info</code> · <code class="inline">/api/device/reboot</code></td><td>读取设备信息 / 重启设备</td></tr>
         <tr><td>POST</td><td><code class="inline">/api/ota</code></td><td>上传固件并转发到设备 /ota</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/status</code> · <code class="inline">/api/logs</code> · <code class="inline">/api/settings</code></td><td>状态 / 日志 / 设置</td></tr>
       </table>
@@ -54,7 +55,7 @@
     <section id="notify">
       <h2>通知推送</h2>
       <div class="endpoint"><span class="method post">POST</span><span>/api/notify</span></div>
-      <p>把一条通知推给所有在线 ESP32。设备在屏幕顶部显示 96px 中文浮层，超时、按 BOOT 或触摸屏幕关闭。</p>
+      <p>把一条通知推给所有在线 ESP32。设备在屏幕顶部显示 96px 中文浮层，超时或短按 BOOT 关闭。</p>
       <table class="api">
         <tr><th>字段</th><th>类型</th><th>说明</th></tr>
         <tr><td><code class="inline">title</code></td><td>string</td><td><b>必填</b>，标题非空</td></tr>
@@ -116,12 +117,23 @@ curl -X POST http://127.0.0.1:8098/api/notify \
   -H 'Content-Type: application/json' \
   -d '{"mode":"pattern","fps":10}'</pre>
       </div>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/encoding</span></div>
+      <p>默认「瓦片模式」只发变化的 16×16 瓦片，静态页面文字清晰；播放视频等高变化画面可切到「视频模式（JPEG）」：整帧编码成 &lt;14.8 KB 的 JPEG（二进制帧 type=0x03）发送，帧率更高但文字略糊。</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/encoding \
+  -H 'Content-Type: application/json' -d '{"mode":"jpeg","quality":40}'
+// 切回瓦片模式
+curl -X POST http://127.0.0.1:8098/api/encoding \
+  -H 'Content-Type: application/json' -d '{"mode":"tiles"}'</pre>
+      </div>
       <p>相关接口：</p>
       <table class="api">
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
         <tr><td>GET</td><td><code class="inline">/api/monitors</code></td><td>返回 <code class="inline">{"monitors":[{"index":1,"name":"...","left":0,"top":0,"width":1920,"height":1080}],"error":null}</code></td></tr>
         <tr><td>GET</td><td><code class="inline">/api/windows</code></td><td>返回可见窗口列表（X11 用 xdotool，Windows 用 pywin32）</td></tr>
-        <tr><td>GET</td><td><code class="inline">/api/screenshot?monitor=1&amp;max_width=960</code></td><td>显示器截图（PNG）；响应头带原始/缩放尺寸</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/screenshot?monitor=1&amp;max_width=960</code></td><td>显示器截图（PNG）；响应头带原始/缩放尺寸；控制台每 2 秒自动刷新</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/window/preview?window_id=&lt;id&gt;</code></td><td>抓取指定窗口当前几何并缩放为 480×320 PNG（控制台窗口实时预览每 2 秒刷新）；失败返回 503 JSON</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/preview</code></td><td>当前 480×320 输出预览（JPEG），尚无帧时 404</td></tr>
       </table>
     </section>
@@ -129,7 +141,7 @@ curl -X POST http://127.0.0.1:8098/api/notify \
     <section id="device-connect">
       <h2>设备连接</h2>
       <div class="endpoint"><span class="method post">POST</span><span>/api/device/connect</span></div>
-      <p>ESP32 先连上同一 WiFi 后，把它的局域网 IP 填到控制台「设备连接」，或者直接调用此接口。主机通过设备 HTTP <code class="inline">POST /config</code> 把本机地址推给 ESP32，设备保存到 NVS 并立即重连 WebSocket；完成后投屏和通知即可用。</p>
+      <p>ESP32 配网（长按 BOOT 2.5 秒开热点 <code class="inline">DeskCast-XXXX</code>，手机访问 <code class="inline">http://192.168.4.1</code>）连上 WiFi 后，把它的局域网 IP 填到控制台「设备与网络」，或直接调用本接口。主机通过设备 HTTP <code class="inline">POST /config</code> 把本机地址推给 ESP32，设备保存到 NVS 并立即重连 WebSocket；完成后投屏和通知即可用。</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">curl -X POST http://127.0.0.1:8098/api/device/connect \
@@ -144,14 +156,15 @@ curl -X POST http://127.0.0.1:8098/api/notify \
   "address": "192.168.1.50",
   "host": "192.168.1.20",
   "port": 8098,
-  "device": {"ok": true, "device": "DeskCast", "fw": "v0.2.3", "host": "192.168.1.20", "port": 8098}
+  "device": {"ok": true, "device": "DeskCast", "fw": "v0.3.0", "name": "DeskCast", "host": "192.168.1.20", "port": 8098}
 }</pre>
       </div>
       <p>地址可以只写 IP（<code class="inline">192.168.1.50</code>）或 <code class="inline">主机:端口</code>（设备 HTTP 端口，默认 80）。连接失败（设备不在线/不在同一网段/超时）返回 HTTP 502；地址格式错误返回 400。成功后会保存到用户配置目录，下次启动控制台自动填入。</p>
       <table class="api">
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
         <tr><td>GET</td><td><code class="inline">/api/settings</code></td><td><code class="inline">{"device_address":"192.168.1.50","listen_port":8098}</code></td></tr>
-        <tr><td>POST</td><td><code class="inline">/api/device/calibrate</code></td><td>下发 <code class="inline">touch_cal</code> 指令，让设备进入 4 点触摸校准；返回 <code class="inline">{"ok":true,"delivered":1}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/device/info</code></td><td>读取设备 <code class="inline">/config</code>：名称、固件、IP、回连主机、配网热点名（<code class="inline">ap</code>）</td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/device/reboot</code></td><td>调用设备 <code class="inline">POST /reboot</code>，设备约 200ms 后重启并自动重连；返回 <code class="inline">{"ok":true,"address":"192.168.1.50"}</code></td></tr>
       </table>
     </section>
 
@@ -162,10 +175,10 @@ curl -X POST http://127.0.0.1:8098/api/notify \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{
-  "version": "0.2.3",
+  "version": "0.3.0",
   "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
              "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
-  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.2.3",
+  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.0",
                "rssi": -35, "heap": 234896, "fps": 10, "tiles_s": 12, "bytes_s": 6144, "online_s": 42.1}],
   "notifications": [],
   "settings": {"device_address": "192.168.1.50", "listen_port": 8098}
@@ -196,7 +209,7 @@ curl -X POST http://127.0.0.1:8098/api/notify \
       <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片。设备 → 主机：</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
-        <pre class="code">{"type":"hello","proto":1,"fw":"v0.2.3","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
+        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.0","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
 {"type":"status","heap":238000,"rssi":-25,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -207,16 +220,15 @@ curl -X POST http://127.0.0.1:8098/api/notify \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{"type":"hello_ack","proto":1,"tile":16,"fps":10}
-{"type":"notify","id":"4d70aeb2","app":"DeskCast","title":"测试通知","body":"正文","priority":"high","sound":"ding","ttl":4000}
-{"type":"cmd","name":"touch_cal"}</pre>
+{"type":"notify","id":"4d70aeb2","app":"DeskCast","title":"测试通知","body":"正文","priority":"high","sound":"ding","ttl":4000}</pre>
       </div>
-      <h3>二进制瓦片帧（小端）</h3>
+      <h3>二进制瓦片帧（小端，type=0x01）</h3>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">u8  type=0x01 | u8 fmt=0(RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved=0
 count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col</pre>
       </div>
-      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 8 块。新连接先发 600 块 keyframe（309,000 字节），之后只发变化块。</p>
+      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 16 块（约 8.2 KB，低于 ESP32 WebSocket 15 KB 上限），按行内连续列打包，设备把连续瓦片合并成一次宽 pushImage。新连接先发 600 块 keyframe（309,000 字节，40 条消息），之后只发变化块。视频模式发送 `[0x03, 0x00, seq_lo, seq_hi] + JPEG` 二进制帧（每帧 ≤ 约 14.8 KB），设备用 LovyanGFX `drawJpg` 整帧解码绘制。</p>
     </section>
 
     <section id="device-http">
@@ -224,12 +236,13 @@ count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col<
       <p>ESP32 连上 WiFi 后在局域网监听 80 端口：</p>
       <table class="api">
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
-        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","fw":"v0.2.3"}</code></td></tr>
-        <tr><td>GET</td><td><code class="inline">/config</code></td><td>当前主机地址/端口/名字/设备 IP</td></tr>
-        <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098}</code>，保存 NVS 并立即重连 WebSocket</td></tr>
+        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.0"}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/config</code></td><td>名称、固件、主机地址/端口、设备 IP、配网热点名（<code class="inline">ap</code>）</td></tr>
+        <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098,"name":"DeskCast"}</code>（<code class="inline">name</code> 可选），保存 NVS 并立即重连 WebSocket</td></tr>
+        <tr><td>POST</td><td><code class="inline">/reboot</code></td><td>返回 <code class="inline">{"ok":true}</code> 后约 200ms 重启设备</td></tr>
         <tr><td>POST</td><td><code class="inline">/ota</code></td><td>multipart 固件上传（字段 <code class="inline">firmware</code>），成功后重启</td></tr>
       </table>
-      <p>配网模式（长按 BOOT 2.5s 开启 SoftAP <code class="inline">DeskCast-XXXX</code>，地址 <code class="inline">192.168.4.1</code>）：<code class="inline">GET /</code>、<code class="inline">GET /scan</code>、<code class="inline">GET /config</code>、<code class="inline">GET /status</code>、<code class="inline">POST /save</code>（表单字段 <code class="inline">ssid/pass/host/port/name</code>）。</p>
+      <p>配网模式（长按 BOOT 2.5s 开启 SoftAP <code class="inline">DeskCast-XXXX</code>，地址 <code class="inline">192.168.4.1</code>）：页面提供 2.4G 扫描列表、手动 SSID、密码显示/隐藏、主机地址与连接进度；端点 <code class="inline">GET /</code>、<code class="inline">GET /scan</code>、<code class="inline">GET /config</code>、<code class="inline">GET /status</code>、<code class="inline">POST /save</code>（表单字段 <code class="inline">ssid/pass/host/port/name</code>）。连接成功后热点保留约 1.8 秒供页面显示 IP，然后自动关闭。</p>
     </section>
 
     <section id="examples">

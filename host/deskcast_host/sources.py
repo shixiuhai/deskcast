@@ -11,6 +11,7 @@ All imports live at the top of the file (project convention).
 """
 from __future__ import annotations
 
+import ctypes
 import io
 import os
 import platform
@@ -36,6 +37,52 @@ from deskcast_host.tiles import W, H
 
 class SourceError(RuntimeError):
     """Raised when a frame source cannot capture (no display, window closed, ...)."""
+
+
+class _WinRect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+def _init_windows_dpi() -> None:
+    """Windows DPI 感知：让 win32 窗口坐标与 mss 截图使用同一套物理像素。"""
+    if platform.system() != "Windows":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _is_windows_cloaked(hwnd: int) -> bool:
+    """判断 UWP 挂起/不可见窗口（DWMWA_CLOAKED = 14），窗口列表里过滤掉。"""
+    try:
+        cloaked = ctypes.c_int(0)
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            int(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return res == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _windows_window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    """窗口可见边框：优先 DWM 扩展边框（去掉阴影），失败退回 GetWindowRect。"""
+    try:
+        rect = _WinRect()
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            int(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect))
+        if res == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        pass
+    left, top, right, bottom = win32gui.GetWindowRect(int(hwnd))
+    return int(left), int(top), int(right), int(bottom)
+
+
+_init_windows_dpi()
 
 
 # --------------------------------------------------------------------------
@@ -139,6 +186,8 @@ class WindowSource:
         self.window_id = str(window_id)
         self.title = title
         self._sct: list = []
+        self._geom: dict | None = None
+        self._geom_at = 0.0
 
     def _geometry(self) -> dict:
         system = platform.system()
@@ -149,9 +198,11 @@ class WindowSource:
                 hwnd = int(self.window_id)
                 if not win32gui.IsWindow(hwnd):
                     raise SourceError("窗口不存在或已关闭")
-                if win32gui.IsIconic(hwnd):
-                    raise SourceError("窗口已最小化")
-                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                    raise SourceError("窗口已隐藏或最小化")
+                if _is_windows_cloaked(hwnd):
+                    raise SourceError("窗口不可见（已挂起/被遮挡的 UWP 窗口）")
+                left, top, right, bottom = _windows_window_rect(hwnd)
             except SourceError:
                 raise
             except Exception as e:
@@ -171,7 +222,11 @@ class WindowSource:
         return _parse_xdotool_geometry(r.stdout)
 
     def grab(self) -> Image.Image:
-        return _sct_grab(self._geometry(), self._sct)
+        now = time.time()
+        if self._geom is None or now - self._geom_at > 0.25:
+            self._geom = self._geometry()
+            self._geom_at = now
+        return _sct_grab(self._geom, self._sct)
 
     def close(self) -> None:
         _close_sct(self._sct)
@@ -211,17 +266,23 @@ def list_windows() -> list[dict]:
     system = platform.system()
     if system == "Windows":
         if win32gui is None:
-            return []
+            raise SourceError("Windows 窗口枚举需要 pywin32（请安装 requirements.txt 或使用最新 Windows 版 exe）")
         windows: list[dict] = []
+        skip_titles = {"Program Manager", "Default IME", "MSCTFIME UI"}
 
         def _cb(hwnd, _extra):
             try:
                 if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
                     return True
-                title = win32gui.GetWindowText(hwnd)
-                if not title:
+                ex_style = win32gui.GetWindowLong(hwnd, -20)  # GWL_EXSTYLE
+                if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
                     return True
-                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                if _is_windows_cloaked(hwnd):
+                    return True
+                title = win32gui.GetWindowText(hwnd).strip()
+                if not title or title in skip_titles:
+                    return True
+                left, top, right, bottom = _windows_window_rect(hwnd)
                 if right - left < 80 or bottom - top < 60:
                     return True
                 windows.append({
@@ -235,8 +296,8 @@ def list_windows() -> list[dict]:
 
         try:
             win32gui.EnumWindows(_cb, None)
-        except Exception:
-            return []
+        except Exception as e:
+            raise SourceError(f"Windows 窗口枚举失败: {e}") from e
         return windows
 
     # Linux / X11
@@ -274,6 +335,27 @@ def list_windows() -> list[dict]:
         except Exception:
             continue
     return out
+
+
+def window_png(window_id: str, max_width: int = 480) -> tuple[bytes, tuple[int, int]]:
+    """抓取指定窗口当前区域并缩放到 480x320，返回 PNG（控制台窗口实时预览用）。"""
+    wid = str(window_id or "").strip()
+    if not wid:
+        raise SourceError("window_id required")
+    src = WindowSource(wid)
+    try:
+        img = src.grab()
+    except SourceError:
+        raise
+    except Exception as e:
+        raise SourceError(f"窗口抓取失败: {e}") from e
+    finally:
+        src.close()
+    if img.width > max_width:
+        img = img.resize((max_width, int(img.height * max_width / img.width)), Image.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), img.size
 
 
 def screenshot_png(monitor: int = 1, max_width: int = 960) -> tuple[bytes, tuple[int, int], tuple[int, int]]:

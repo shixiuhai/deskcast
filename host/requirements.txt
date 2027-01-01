@@ -7,3 +7,6 @@ mss>=10
 # optional (desktop integration / packaging)
 # pystray>=0.19
 # pyinstaller>=6
+
+# Windows 窗口枚举/几何（仅 Windows 安装）
+pywin32>=306 ; sys_platform == "win32"

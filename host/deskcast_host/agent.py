@@ -25,7 +25,7 @@ from PIL import Image
 from deskcast_host import __version__
 from deskcast_host.settings import default_settings_path, load_settings, save_settings
 from deskcast_host.sources import PatternSource, RegionSource, WindowSource
-from deskcast_host.tiles import ALL_TILES, MAX_TILES_PER_MSG, TILE, build_msg, rect_tiles, tile_diff, to565
+from deskcast_host.tiles import ALL_TILES, MAX_TILES_PER_MSG, TILE, build_msg, pack_tiles, rect_tiles, tile_diff, to565
 
 
 class RingLog:
@@ -71,6 +71,10 @@ class Agent:
         self.listen_port = int(port)
         self.settings_path = Path(settings_path) if settings_path is not None else None
         self._settings = load_settings(self.settings_path)
+        self.encoding = str(self._settings.get("encoding") or "tiles")
+        if self.encoding not in ("tiles", "jpeg"):
+            self.encoding = "tiles"
+        self.jpeg_quality = max(10, min(85, int(self._settings.get("jpeg_quality") or 40)))
         if fps is None:
             fps = int(self._settings.get("fps") or 10)
         self.fps = max(1, min(30, int(fps)))
@@ -122,6 +126,30 @@ class Agent:
             self.fps = new_fps
             self._settings["fps"] = new_fps
             save_settings(self._settings, self.settings_path)
+
+    def set_encoding(self, mode: str, quality: int | None = None) -> dict:
+        """切换编码：tiles=只发变化瓦片（文字清晰）；jpeg=整帧 JPEG（视频更高帧率）。"""
+        if mode not in ("tiles", "jpeg"):
+            raise ValueError("encoding must be 'tiles' or 'jpeg'")
+        if quality is not None:
+            self.jpeg_quality = max(10, min(85, int(quality)))
+        self.encoding = mode
+        self._settings["encoding"] = mode
+        self._settings["jpeg_quality"] = self.jpeg_quality
+        save_settings(self._settings, self.settings_path)
+        self.log.add(f"编码模式 -> {mode}" + (f"（JPEG q{self.jpeg_quality}）" if mode == "jpeg" else ""))
+        return self.status()
+
+    @staticmethod
+    def _encode_jpeg(img: Image.Image, quality: int, max_bytes: int = 14800) -> bytes | None:
+        """Encode a 480x320 frame to JPEG, lowering quality until it fits WS frame limit."""
+        for q in range(quality, 4, -8):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=q)
+            data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return data
+        return None
 
     def set_source(self, mode: str, **kw) -> dict:
         """Switch projection source (`pattern`, `region` or `window`)."""
@@ -236,38 +264,58 @@ class Agent:
             self.log.add(f"设备断开 {peer}（在线 {len(self.devices)}）")
 
     async def _send_loop(self, dev: DeviceSession) -> None:
-        """Stream keyframe on connect, then only changed 16x16 tiles."""
+        """向设备发送画面：瓦片模式只发变化块；视频模式发整帧 JPEG（type=0x03）。"""
         last_sent = None
         last_fid = -1
+        last_enc = ""
         seq = 0
         stat_t = time.time()
         tiles_s = bytes_s = frames_s = 0
         try:
             while True:
                 fid = self.frame_id
+                enc = self.encoding
+                if enc != last_enc:
+                    last_enc = enc
+                    last_sent = None
+                    dev.force_tiles.clear()
+                    self.log.add(f"发送模式 -> {dev.peer}: {enc}")
                 if fid != last_fid and self.latest565 is not None:
-                    cur = self.latest565
-                    last_fid = fid
-                    tiles = ALL_TILES if last_sent is None else tile_diff(last_sent, cur)
-                    if dev.force_tiles:
-                        if last_sent is None:
-                            dev.force_tiles.clear()
-                        else:
-                            tiles = sorted(set(tiles) | dev.force_tiles)
-                            dev.force_tiles.clear()
-                    if tiles:
-                        for i in range(0, len(tiles), MAX_TILES_PER_MSG):
-                            batch = tiles[i:i + MAX_TILES_PER_MSG]
-                            msg = build_msg(cur, batch, seq)
-                            seq = (seq + 1) & 0xFFFF
-                            async with dev.send_lock:
-                                await dev.ws.send_bytes(msg)
-                            tiles_s += len(batch)
-                            bytes_s += len(msg)
-                        frames_s += 1
-                        if last_sent is None:
-                            self.log.add(f"keyframe -> {dev.peer}: {len(tiles)} tiles / {bytes_s} B")
-                    last_sent = cur
+                    if enc == "jpeg":
+                        img = self.latest_img
+                        if img is not None:
+                            last_fid = fid
+                            jpg = await asyncio.to_thread(self._encode_jpeg, img, self.jpeg_quality)
+                            if jpg:
+                                seq = (seq + 1) & 0xFFFF
+                                msg = bytes((0x03, 0, seq & 0xFF, (seq >> 8) & 0xFF)) + jpg
+                                async with dev.send_lock:
+                                    await dev.ws.send_bytes(msg)
+                                tiles_s += 1
+                                bytes_s += len(msg)
+                                frames_s += 1
+                    else:
+                        cur = self.latest565
+                        last_fid = fid
+                        tiles = ALL_TILES if last_sent is None else tile_diff(last_sent, cur)
+                        if dev.force_tiles:
+                            if last_sent is None:
+                                dev.force_tiles.clear()
+                            else:
+                                tiles = sorted(set(tiles) | dev.force_tiles)
+                                dev.force_tiles.clear()
+                        if tiles:
+                            for batch in pack_tiles(tiles):
+                                msg = build_msg(cur, batch, seq)
+                                seq = (seq + 1) & 0xFFFF
+                                async with dev.send_lock:
+                                    await dev.ws.send_bytes(msg)
+                                tiles_s += len(batch)
+                                bytes_s += len(msg)
+                            frames_s += 1
+                            if last_sent is None:
+                                self.log.add(f"keyframe -> {dev.peer}: {len(tiles)} tiles / {bytes_s} B")
+                        last_sent = cur
 
                 now = time.time()
                 if now - stat_t >= 1.0:
@@ -307,21 +355,6 @@ class Agent:
                 self.log.add(f"通知发送失败 {dev.peer}：{e}", "error")
         self.log.add(f"通知 {nid}：{title!r} -> {delivered} 台设备")
         return item, delivered
-
-    # ----------------------------------------------------------------- commands
-    async def send_command(self, name: str) -> int:
-        """Send a control command JSON (`{"type":"cmd","name":...}`) to devices."""
-        frame = json.dumps({"type": "cmd", "name": name})
-        delivered = 0
-        for dev in list(self.devices.values()):
-            try:
-                async with dev.send_lock:
-                    await dev.ws.send_text(frame)
-                delivered += 1
-            except Exception as e:
-                self.log.add(f"指令发送失败 {dev.peer}：{e}", "error")
-        self.log.add(f"指令 {name} -> {delivered} 台设备")
-        return delivered
 
     # --------------------------------------------------------- device address
     @property
@@ -408,7 +441,7 @@ class Agent:
             return {"ok": False, "status": 0, "response": str(e)[:200], "device": None}
 
     async def configure_device(self, address: str) -> dict:
-        """Push this host's address to the device at `address` and persist it."""
+        """把本机地址推给 ESP32（设备 POST /config），成功后保存到 deskcast.json。"""
         base_url, host, port = self._normalize_device_address(address)
         local_ip = await asyncio.to_thread(self._local_ip_for, host, port)
         if local_ip.startswith("127."):
@@ -430,6 +463,70 @@ class Agent:
             "port": self.listen_port,
             "device": result.get("device"),
         }
+
+    # -------------------------------------------------------------- device HTTP
+    # 以下为设备 HTTP 辅助：优先用配置的 ESP32 地址，否则用当前在线设备 IP
+    def _device_target(self) -> tuple[str, str]:
+        """Return (base_url, host) for the configured or currently online device."""
+        if self.device_address:
+            base_url, host, _port = self._normalize_device_address(self.device_address)
+            return base_url, host
+        if self.devices:
+            dev = next(iter(self.devices.values()))
+            ip = dev.hello.get("ip") or dev.peer.split(":")[0]
+            if ip:
+                return f"http://{ip}", ip
+        raise RuntimeError("没有在线设备，且未配置 ESP32 地址")
+
+    @staticmethod
+    def _device_request(base_url: str, path: str, payload: dict | None = None,
+                        timeout: float = 4.0) -> dict:
+        """GET (payload None) or POST JSON to a device HTTP endpoint."""
+        data = None
+        headers = {}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            base_url + path,
+            data=data,
+            method="POST" if payload is not None else "GET",
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                return {"ok": resp.status == 200, "status": resp.status, "data": parsed}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")[:200]
+            return {"ok": False, "status": e.code, "error": raw}
+        except Exception as e:
+            return {"ok": False, "status": 0, "error": str(e)[:200]}
+
+    async def get_device_info(self) -> dict:
+        """Read /config from the device (name, fw, host/port, ip, portal AP name)."""
+        base_url, host = self._device_target()
+        res = await asyncio.to_thread(self._device_request, base_url, "/config")
+        if not res.get("ok") or not isinstance(res.get("data"), dict):
+            reason = res.get("error") or f"HTTP {res.get('status')}"
+            raise RuntimeError(f"读取设备信息失败（{host}）：{reason}")
+        data = res["data"]
+        data["address"] = self.device_address or data.get("ip") or host
+        return {"ok": True, "device": data}
+
+    async def reboot_device(self) -> dict:
+        """POST /reboot to the configured or online device."""
+        base_url, host = self._device_target()
+        self.log.add(f"重启设备 {host}")
+        res = await asyncio.to_thread(self._device_request, base_url, "/reboot", {})
+        if not res.get("ok"):
+            reason = res.get("error") or f"HTTP {res.get('status')}"
+            raise RuntimeError(f"重启设备失败（{host}）：{reason}")
+        return {"ok": True, "address": host}
 
     # --------------------------------------------------------------------- OTA
     async def flash_firmware(self, data: bytes) -> dict:
@@ -509,6 +606,7 @@ class Agent:
             "devices": devs,
             "notifications": self.notifications[-30:],
             "settings": self.settings,
+            "encoding": {"mode": self.encoding, "quality": self.jpeg_quality},
         }
 
     def preview_jpeg(self, quality: int = 75) -> bytes | None:

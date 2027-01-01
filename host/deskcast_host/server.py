@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from deskcast_host import __version__
 from deskcast_host.agent import Agent
 from deskcast_host.dbus_notify import DbusNotificationListener
-from deskcast_host.sources import SourceError, list_monitors, list_windows, screenshot_png
+from deskcast_host.sources import SourceError, list_monitors, list_windows, screenshot_png, window_png
 
 WEB_DIR = Path(__file__).parent / "web"
 
@@ -83,6 +83,14 @@ def create_app(agent: Agent) -> FastAPI:
             },
         )
 
+    @app.get("/api/window/preview")
+    async def api_window_preview(window_id: str = "") -> Response:
+        try:
+            png, _size = await asyncio.to_thread(window_png, window_id)
+        except SourceError as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
     @app.get("/api/preview")
     async def api_preview() -> Response:
         jpeg = agent.preview_jpeg()
@@ -113,6 +121,15 @@ def create_app(agent: Agent) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         return {"ok": True, "status": status}
 
+    @app.post("/api/encoding")
+    async def api_encoding(request: Request) -> dict:
+        data = await request.json()
+        try:
+            status = agent.set_encoding(str(data.get("mode") or ""), data.get("quality"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True, "status": status}
+
     @app.post("/api/notify")
     async def api_notify(request: Request) -> dict:
         data = await request.json()
@@ -129,12 +146,6 @@ def create_app(agent: Agent) -> FastAPI:
         )
         return {"ok": True, "id": item["id"], "delivered": delivered, "notification": item}
 
-    @app.post("/api/device/calibrate")
-    async def api_device_calibrate() -> dict:
-        """Ask the device to enter interactive touch calibration."""
-        delivered = await agent.send_command("touch_cal")
-        return {"ok": True, "delivered": delivered}
-
     @app.get("/api/settings")
     async def api_settings() -> dict:
         return agent.settings
@@ -147,6 +158,22 @@ def create_app(agent: Agent) -> FastAPI:
             return await agent.configure_device(str(data.get("address") or ""))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except RuntimeError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+
+    @app.get("/api/device/info")
+    async def api_device_info() -> dict:
+        """Read device configuration/status via device HTTP GET /config."""
+        try:
+            return await agent.get_device_info()
+        except RuntimeError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+
+    @app.post("/api/device/reboot")
+    async def api_device_reboot() -> dict:
+        """Ask the device to reboot (POST /reboot on device HTTP)."""
+        try:
+            return await agent.reboot_device()
         except RuntimeError as e:
             raise HTTPException(status_code=502, detail=str(e))
 

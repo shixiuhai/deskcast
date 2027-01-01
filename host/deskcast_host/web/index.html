@@ -27,15 +27,39 @@
 <main>
   <section class="panel wide" id="device-connect">
     <div class="h2-row">
-      <h2>设备连接</h2>
-      <a class="doc-link" href="/api-docs#device-connect">设备连接 API →</a>
+      <h2>设备与网络</h2>
+      <div class="row" style="margin:0">
+        <a class="doc-link" href="/api-docs#device-connect">设备 API →</a>
+        <a class="doc-link" href="/api-docs#device-http">BOOT 配网接口 →</a>
+      </div>
     </div>
     <div class="row">
       <label>ESP32 地址 <input id="dev-addr" placeholder="例如 192.168.1.50" style="width:180px"></label>
       <button id="btn-connect-device">连接 / 应用</button>
+      <button id="btn-dev-info" class="secondary">刷新设备信息</button>
+      <button id="btn-dev-reboot" class="secondary danger">重启设备</button>
       <span id="dev-connect-msg" class="muted"></span>
     </div>
-    <div class="muted">ESP32 先连上同一个 WiFi（触摸/长按 BOOT 配网，或 secrets.h 默认值）。填它的局域网 IP 后点「连接 / 应用」：主机会把本机地址推给设备，设备自动连上来，随后就能投屏和收通知。设备已自动连上时这里会显示它的 IP，可用于 OTA 和重新配置。</div>
+    <div class="device-grid">
+      <div class="info-grid">
+        <div><span>设备名称</span><b id="di-name">-</b></div>
+        <div><span>固件版本</span><b id="di-fw">-</b></div>
+        <div><span>设备 IP</span><b id="di-ip">-</b></div>
+        <div><span>回连主机</span><b id="di-host">-</b></div>
+        <div><span>配网热点</span><b id="di-ap">DeskCast-XXXX</b></div>
+        <div><span>主机监听端口</span><b id="di-port">8098</b></div>
+        <div style="grid-column:1/-1"><span>配置文件（当前执行目录）</span><b id="di-config">deskcast.json</b></div>
+      </div>
+      <div class="steps-box">
+        <div class="muted" style="margin-bottom:4px">ESP32 配网（仅 2.4GHz · BOOT 触发）</div>
+        <ol class="steps">
+          <li>长按 BOOT 2.5 秒，屏幕显示热点 <b id="ap-name">DeskCast-XXXX</b></li>
+          <li>手机连接该热点，浏览器打开 <b>http://192.168.4.1</b></li>
+          <li>选 WiFi、填密码和主机 IP，保存后设备自动连网并关闭热点</li>
+          <li>回到本页填 ESP32 的 IP 点「连接 / 应用」，设备自动回连本机</li>
+        </ol>
+      </div>
+    </div>
   </section>
 
   <section class="panel">
@@ -43,6 +67,7 @@
     <div class="row">
       <label><input type="radio" name="mode" value="pattern" checked> 测试画面</label>
       <label><input type="radio" name="mode" value="region"> 屏幕区域</label>
+      <label><input type="radio" name="mode" value="window"> 窗口</label>
       <label style="margin-left:auto">显示器 <select id="monitor"></select></label>
     </div>
     <div class="row">
@@ -51,10 +76,23 @@
       <button id="btn-win-refresh" class="secondary">刷新</button>
     </div>
 
+    <div class="shot-bar">
+      <span class="muted" id="shot-meta">显示器截图每 2 秒自动刷新</span>
+      <button id="btn-shot-refresh" class="secondary mini" type="button">刷新截图</button>
+    </div>
     <div id="shot-wrap">
       <img id="shot" alt="桌面截图">
       <div id="sel"></div>
+      <div id="win-box" class="win-box"></div>
       <div id="shot-hint">在截图上拖拽框选要投到 480×320 的区域</div>
+    </div>
+    <div class="win-preview-row" id="win-preview-row">
+      <img id="win-preview" alt="窗口实时预览">
+      <div class="meta">
+        <div><b id="win-preview-title">-</b></div>
+        <div>窗口实时预览每 2 秒刷新；点「投此窗口」切换投屏源。</div>
+        <div id="win-preview-meta"></div>
+      </div>
     </div>
 
     <div class="grid4">
@@ -65,6 +103,11 @@
     </div>
     <div class="row">
       <label>FPS <input id="fps" type="number" value="10" min="1" max="30" style="width:64px"></label>
+      <button class="secondary mini" type="button" data-fps="10">10</button>
+      <button class="secondary mini" type="button" data-fps="15">15</button>
+      <button class="secondary mini" type="button" data-fps="20">20</button>
+      <button class="secondary mini" type="button" data-fps="30">30</button>
+      <label title="适合播放视频/动画：整帧 JPEG 发送，帧率更高；静态文字建议用瓦片模式更清晰"><input type="checkbox" id="video-mode"> 视频模式（JPEG）</label>
       <button id="btn-apply">应用投屏</button>
       <button id="btn-pattern" class="secondary">切回测试画面</button>
       <span id="src-state" class="muted"></span>
@@ -114,8 +157,6 @@
       <input id="ota-file" type="file" accept=".bin">
       <button id="btn-ota">上传并升级</button>
       <span id="ota-msg" class="muted"></span>
-      <button id="btn-touch-cal" class="secondary">触摸校准</button>
-      <span id="cal-msg" class="muted"></span>
     </div>
   </section>
 
@@ -124,6 +165,7 @@
     <pre id="logs" class="logs"></pre>
   </section>
 </main>
+<div id="toasts" class="toasts" aria-live="polite"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -134,15 +176,33 @@ let userPickedMode = false;
 let drag = { active: false, x0: 0, y0: 0, rect: null };
 let selPx = { x: 0, y: 0, w: 0, h: 0 };
 let previewObjUrl = null;
+let winPreviewObjUrl = null;
+let winPreviewBusy = false;
 let addrDirty = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
   if (!r.ok) {
-    let t = await r.text();
-    throw new Error(t.slice(0, 200));
+    let msg = 'HTTP ' + r.status;
+    try {
+      const j = await r.json();
+      msg = j.detail || j.error || JSON.stringify(j);
+    } catch (e) {
+      try { msg = (await r.text()).slice(0, 200) || msg; } catch (e2) {}
+    }
+    throw new Error(String(msg));
   }
   return r.json();
+}
+function toast(text, cls = 'ok', ms = 3600) {
+  const box = $('toasts');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + cls;
+  el.textContent = text;
+  box.appendChild(el);
+  while (box.children.length > 4) box.removeChild(box.firstChild);
+  setTimeout(() => el.remove(), ms);
 }
 function pill(id, text, cls) {
   const el = $(id);
@@ -164,14 +224,14 @@ async function refreshStatus() {
       if (!addrDirty && !$('dev-addr').value && d.ip) $('dev-addr').value = d.ip;
       const cm = $('dev-connect-msg');
       if (cm.textContent.startsWith('已通知设备连接')) cm.textContent = '设备已上线：' + (d.ip || '-');
-      $('devjson').textContent = JSON.stringify({ device: d, source: s.source }, null, 2);
+      $('devjson').textContent = JSON.stringify({ device: d, source: s.source, encoding: s.encoding }, null, 2);
     } else {
       pill('pill-device', '设备 离线', 'warn');
       pill('pill-ip', 'IP：-');
       pill('pill-rssi', 'RSSI：-');
       pill('pill-heap', 'Heap：-');
       pill('pill-fps', '- 帧/s');
-      $('devjson').textContent = JSON.stringify({ source: s.source }, null, 2);
+      $('devjson').textContent = JSON.stringify({ source: s.source, encoding: s.encoding }, null, 2);
     }
     let srcText = '测试画面';
     if (s.source.mode === 'region') {
@@ -185,6 +245,7 @@ async function refreshStatus() {
       const el = document.querySelector(`input[name=mode][value="${s.source.mode}"]`);
       if (el) el.checked = true;
     }
+    if (s.encoding) $('video-mode').checked = s.encoding.mode === 'jpeg';
     renderNotifs(s.notifications || []);
   } catch (e) {
     pill('pill-device', '服务未连接', 'err');
@@ -233,7 +294,7 @@ async function refreshPreview() {
   } catch (e) {}
 }
 
-/* ---------------- monitors / screenshot / region selection ---------------- */
+/* ---------------- 显示器 / 截图 / 区域框选（截图每 2 秒自动刷新） ---------------- */
 async function loadMonitors() {
   try {
     const r = await api('/api/monitors');
@@ -260,11 +321,66 @@ async function loadMonitors() {
 }
 
 function loadShot() {
-  if (!curMon) return;
+  if (!curMon || drag.active) return;
   $('shot').src = `/api/screenshot?monitor=${curMon.index}&t=${Date.now()}`;
 }
 
-async function loadWindows() {
+function selectedWindow() {
+  const wid = $('window').value;
+  return windows.find(w => w.id === wid) || null;
+}
+
+function syncWindowBox() {
+  const box = $('win-box');
+  const w = selectedWindow();
+  const img = $('shot');
+  if (!w || !curMon || !img.naturalWidth) { box.style.display = 'none'; return; }
+  const rect = img.getBoundingClientRect();
+  const sx = rect.width / curMon.width, sy = rect.height / curMon.height;
+  const x = (w.x - curMon.left) * sx;
+  const y = (w.y - curMon.top) * sy;
+  const ww = w.width * sx, hh = w.height * sy;
+  if (x + ww < 0 || y + hh < 0 || x > rect.width || y > rect.height) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  box.style.left = x + 'px';
+  box.style.top = y + 'px';
+  box.style.width = ww + 'px';
+  box.style.height = hh + 'px';
+}
+
+async function loadWindowPreview() {
+  const w = selectedWindow();
+  const row = $('win-preview-row');
+  if (!w) {
+    row.classList.remove('show');
+    return;
+  }
+  if (winPreviewBusy) return;
+  winPreviewBusy = true;
+  $('win-preview-title').textContent = w.title || ('窗口 ' + w.id);
+  $('win-preview-meta').textContent = `${w.width}×${w.height} @ (${w.x},${w.y})`;
+  try {
+    const r = await fetch(`/api/window/preview?window_id=${encodeURIComponent(w.id)}&t=${Date.now()}`);
+    if (!r.ok) {
+      let reason = 'HTTP ' + r.status;
+      try { const j = await r.json(); reason = j.error || reason; } catch (e) {}
+      throw new Error(reason);
+    }
+    const blob = await r.blob();
+    if (winPreviewObjUrl) URL.revokeObjectURL(winPreviewObjUrl);
+    winPreviewObjUrl = URL.createObjectURL(blob);
+    $('win-preview').src = winPreviewObjUrl;
+    row.classList.add('show');
+    $('win-preview-meta').textContent = `${w.width}×${w.height} @ (${w.x},${w.y}) · ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    row.classList.add('show');
+    $('win-preview-meta').textContent = '窗口抓取失败：' + e.message;
+  } finally {
+    winPreviewBusy = false;
+  }
+}
+
+async function loadWindows(manual = false) {
   try {
     const r = await api('/api/windows');
     windows = r.windows || [];
@@ -274,8 +390,9 @@ async function loadWindows() {
     if (!windows.length) {
       const o = document.createElement('option');
       o.value = '';
-      o.textContent = '没有可选窗口' + (r.error ? '（' + r.error + '）' : '');
+      o.textContent = r.error ? ('窗口枚举失败：' + r.error) : '没有可选窗口（打开一个普通桌面窗口后点刷新）';
       sel.appendChild(o);
+      if (manual) toast(r.error ? ('窗口枚举失败：' + r.error) : '当前没有可选窗口', r.error ? 'err' : 'warn');
       return;
     }
     for (const w of windows) {
@@ -285,8 +402,16 @@ async function loadWindows() {
       if (w.id === keep) o.selected = true;
       sel.appendChild(o);
     }
+    if (!selectedWindow()) sel.selectedIndex = 0;
+    syncWindowBox();
+    if (manual) {
+      toast(`已刷新窗口列表：${windows.length} 个可选窗口`, 'ok');
+      loadWindowPreview();
+    }
   } catch (e) {
     $('window').innerHTML = '<option value="">窗口枚举失败</option>';
+    $('win-preview-row').classList.remove('show');
+    if (manual) toast('窗口枚举失败：' + e.message, 'err');
   }
 }
 
@@ -317,6 +442,8 @@ const shotEl = $('shot');
 shotEl.addEventListener('load', () => {
   $('shot-hint').style.display = 'none';
   syncSelFromInputs();
+  syncWindowBox();
+  $('shot-meta').textContent = `显示器截图自动刷新 · 更新于 ${new Date().toLocaleTimeString()}`;
 });
 shotEl.addEventListener('error', () => {
   $('shot-hint').style.display = 'flex';
@@ -325,7 +452,16 @@ shotEl.addEventListener('error', () => {
 $('monitor').addEventListener('change', (e) => {
   curMon = monitors.find(m => String(m.index) === e.target.value) || null;
   $('sel').style.display = 'none';
+  $('win-box').style.display = 'none';
   loadShot();
+});
+$('window').addEventListener('change', () => {
+  syncWindowBox();
+  loadWindowPreview();
+});
+$('btn-shot-refresh').addEventListener('click', () => {
+  loadShot();
+  loadWindowPreview();
 });
 shotEl.addEventListener('mousedown', (e) => {
   if (!curMon) return;
@@ -357,12 +493,18 @@ window.addEventListener('mouseup', () => {
   userPickedMode = true;
 });
 
-/* ------------------------------- source apply ------------------------------ */
+/* ------------------------------- 投屏源切换（成功后右下角 toast 提示） ------------------------------ */
+function describeSource(body, w) {
+  if (body.mode === 'pattern') return '测试画面';
+  if (body.mode === 'region') return `屏幕区域 ${body.width}×${body.height} @ (${body.left},${body.top})`;
+  return `窗口「${(w && w.title) || body.title || body.window_id}」`;
+}
 async function postSource(mode) {
   const fps = parseInt($('fps').value || '10', 10);
   const body = { mode, fps };
+  let picked = null;
   if (mode === 'region') {
-    if (!curMon) { alert('没有可用的显示器（headless？）'); return; }
+    if (!curMon) { toast('没有可用的显示器（headless？）', 'err'); return; }
     body.monitor = curMon.index;
     body.left = parseInt($('rx').value, 10) || 0;
     body.top = parseInt($('ry').value, 10) || 0;
@@ -370,17 +512,20 @@ async function postSource(mode) {
     body.height = parseInt($('rh').value, 10) || 320;
   } else if (mode === 'window') {
     const wid = $('window').value;
-    if (!wid) { alert('请先选择一个窗口'); return; }
-    const w = windows.find(x => x.id === wid);
+    if (!wid) { toast('请先选择一个窗口（没有窗口时点「刷新」）', 'err'); return; }
+    picked = windows.find(x => x.id === wid) || null;
     body.window_id = wid;
-    body.title = w ? w.title : '';
+    body.title = picked ? picked.title : '';
   }
   try {
     await api('/api/source', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const radio = document.querySelector(`input[name=mode][value="${mode}"]`);
+    if (radio) radio.checked = true;
+    toast(`投屏已切换：${describeSource(body, picked)} · ${Math.min(30, Math.max(1, fps))} fps`, 'ok');
     await refreshStatus();
     await refreshLogs();
   } catch (e) {
-    alert('切换失败：' + e.message);
+    toast('切换失败：' + e.message, 'err');
   }
 }
 
@@ -392,19 +537,42 @@ $('btn-pattern').addEventListener('click', () => {
   document.querySelector('input[name=mode][value="pattern"]').checked = true;
   postSource('pattern');
 });
-$('btn-window').addEventListener('click', () => postSource('window'));
-$('btn-win-refresh').addEventListener('click', loadWindows);
+$('btn-window').addEventListener('click', () => {
+  const radio = document.querySelector('input[name=mode][value="window"]');
+  if (radio) radio.checked = true;
+  userPickedMode = true;
+  postSource('window');
+});
+$('btn-win-refresh').addEventListener('click', () => loadWindows(true));
 document.querySelectorAll('input[name=mode]').forEach(el => el.addEventListener('change', () => { userPickedMode = true; }));
 ['rx', 'ry', 'rw', 'rh'].forEach(id => $(id).addEventListener('change', () => {
   const radio = document.querySelector('input[name=mode][value="region"]');
   radio.checked = true;
   syncSelFromInputs();
 }));
+document.querySelectorAll('[data-fps]').forEach(btn => btn.addEventListener('click', () => {
+  $('fps').value = btn.dataset.fps;
+  toast('FPS 设为 ' + btn.dataset.fps + '（点「应用投屏」生效）', 'ok', 2200);
+}));
+$('video-mode').addEventListener('change', async () => {
+  const jpeg = $('video-mode').checked;
+  try {
+    await api('/api/encoding', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: jpeg ? 'jpeg' : 'tiles', quality: 40 }),
+    });
+    toast(jpeg ? '已切到视频模式（JPEG）：适合播放视频/动画' : '已切到瓦片模式：文字更清晰', 'ok');
+  } catch (e) {
+    $('video-mode').checked = !jpeg;
+    toast('切换编码模式失败：' + e.message, 'err');
+  }
+});
 
-/* ------------------------------- notifications ----------------------------- */
+/* ------------------------------- 通知测试与历史 ----------------------------- */
 $('btn-notify').addEventListener('click', async () => {
   const title = $('n-title').value.trim();
-  if (!title) { alert('请填写标题'); return; }
+  if (!title) { toast('请填写通知标题', 'err'); return; }
   const body = {
     app: $('n-app').value.trim() || 'DeskCast',
     title,
@@ -413,19 +581,20 @@ $('btn-notify').addEventListener('click', async () => {
     sound: $('n-sound').value,
   };
   try {
-    await api('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await api('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     $('n-title').value = '';
     $('n-body').value = '';
+    toast(`通知已发送：${title}（送达 ${r.delivered || 0} 台设备）`, (r.delivered || 0) > 0 ? 'ok' : 'warn');
     await refreshStatus();
   } catch (e) {
-    alert('发送失败：' + e.message);
+    toast('发送失败：' + e.message, 'err');
   }
 });
 
-/* ----------------------------------- OTA ----------------------------------- */
+/* ----------------------------------- 固件 OTA ----------------------------------- */
 $('btn-ota').addEventListener('click', async () => {
   const f = $('ota-file').files[0];
-  if (!f) { alert('请选择固件 .bin 文件'); return; }
+  if (!f) { toast('请选择固件 .bin 文件', 'err'); return; }
   if (!confirm(`确认上传固件 ${f.name}（${Math.round(f.size / 1024)} KB）并让设备升级重启？`)) return;
   $('ota-msg').textContent = '上传中…';
   try {
@@ -436,34 +605,76 @@ $('btn-ota').addEventListener('click', async () => {
       body: buf,
     });
     const d = await r.json();
-    $('ota-msg').textContent = d.ok ? '升级成功，设备正在重启…' : ('升级失败：' + (d.response || d.detail || r.status));
+    if (d.ok) {
+      $('ota-msg').textContent = '升级成功，设备正在重启…';
+      toast('固件升级成功，设备正在重启', 'ok');
+    } else {
+      const reason = d.response || d.detail || r.status;
+      $('ota-msg').textContent = '升级失败：' + reason;
+      toast('固件升级失败：' + reason, 'err');
+    }
   } catch (e) {
     $('ota-msg').textContent = '升级失败：' + e;
+    toast('固件升级失败：' + e.message, 'err');
   }
 });
 
-$('btn-touch-cal').addEventListener('click', async () => {
-  if (!confirm('让屏幕进入触摸校准？请在屏幕上依次点击 4 个角点。')) return;
+/* ------------------------------ 设备与网络（设备信息/重启/BOOT 配网引导） --------------------------- */
+function renderDeviceInfo(info, err) {
+  if (info) {
+    $('di-name').textContent = info.name || 'DeskCast';
+    $('di-fw').textContent = info.fw || '-';
+    $('di-ip').textContent = info.ip || '-';
+    $('di-host').textContent = info.host ? `${info.host}:${info.port || 8098}` : '-';
+    const ap = info.ap || 'DeskCast-XXXX';
+    $('di-ap').textContent = ap;
+    $('ap-name').textContent = ap;
+  } else if (err) {
+    $('di-name').textContent = '未连接 / 不可达';
+    $('di-fw').textContent = '-';
+    $('di-ip').textContent = '-';
+    $('di-host').textContent = '-';
+  }
+}
+async function loadDeviceInfo(manual = false) {
   try {
-    const r = await api('/api/device/calibrate', { method: 'POST' });
-    $('cal-msg').textContent = r.delivered ? '已发送：请在屏幕上依次点击 4 个角点' : '没有在线设备';
+    const r = await api('/api/device/info');
+    renderDeviceInfo(r.device);
+    if (manual) toast('已刷新设备信息：' + (r.device.name || 'DeskCast') + ' · ' + (r.device.fw || '-'), 'ok');
+    return r.device;
   } catch (e) {
-    $('cal-msg').textContent = '发送失败：' + e;
+    renderDeviceInfo(null, e.message);
+    if (manual) toast('读取设备信息失败：' + e.message, 'err');
+    return null;
   }
-});
-
-/* ------------------------------ device connect ----------------------------- */
+}
 async function loadSettings() {
   try {
     const r = await api('/api/settings');
     if (!$('dev-addr').value && r.device_address) $('dev-addr').value = r.device_address;
+    if (r.config_path) $('di-config').textContent = r.config_path;
+    if (r.listen_port) $('di-port').textContent = r.listen_port;
+    await loadDeviceInfo(false);
   } catch (e) {}
 }
 
 $('dev-addr').addEventListener('input', () => { addrDirty = true; });
+$('btn-dev-info').addEventListener('click', () => loadDeviceInfo(true));
+$('btn-dev-reboot').addEventListener('click', async () => {
+  if (!confirm('确认重启 ESP32？设备会断开几秒后自动重连。')) return;
+  try {
+    const r = await api('/api/device/reboot', { method: 'POST' });
+    toast('已发送重启指令：' + (r.address || '设备重启中'), 'ok');
+    $('dev-connect-msg').textContent = '设备重启中，等待重新上线…';
+    setTimeout(refreshStatus, 2500);
+    setTimeout(() => { refreshStatus(); loadDeviceInfo(false); }, 6000);
+  } catch (e) {
+    toast('重启失败：' + e.message, 'err');
+  }
+});
 $('btn-connect-device').addEventListener('click', async () => {
   const address = $('dev-addr').value.trim();
-  if (!address) { alert('请填写 ESP32 地址（例如 192.168.1.50）'); return; }
+  if (!address) { toast('请填写 ESP32 地址（例如 192.168.1.50）', 'err'); return; }
   const msg = $('dev-connect-msg');
   msg.textContent = '正在连接设备…';
   try {
@@ -475,14 +686,16 @@ $('btn-connect-device').addEventListener('click', async () => {
     addrDirty = false;
     $('dev-addr').value = r.address || address;
     msg.textContent = `已通知设备连接 ${r.host}:${r.port}，等待设备上线…`;
+    toast(`已向设备下发回连地址 ${r.host}:${r.port}`, 'ok');
     setTimeout(refreshStatus, 1500);
-    setTimeout(refreshStatus, 4000);
+    setTimeout(() => { refreshStatus(); loadDeviceInfo(false); }, 3500);
   } catch (e) {
     msg.textContent = '连接失败：' + e.message;
+    toast('连接设备失败：' + e.message, 'err');
   }
 });
 
-/* ---------------------------------- boot ----------------------------------- */
+/* ---------------------------------- 启动轮询 ----------------------------------- */
 loadSettings();
 loadMonitors();
 loadWindows();
@@ -492,7 +705,13 @@ refreshPreview();
 setInterval(refreshStatus, 1000);
 setInterval(refreshPreview, 1000);
 setInterval(refreshLogs, 2000);
-setInterval(loadWindows, 6000);
+setInterval(() => loadWindows(false), 6000);
+setInterval(() => loadDeviceInfo(false), 20000);
+setInterval(() => {
+  if (document.hidden || drag.active) return;
+  loadShot();
+  loadWindowPreview();
+}, 2000);
 </script>
 </body>
 </html>

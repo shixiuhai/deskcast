@@ -67,6 +67,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r host/requirements-dev.txt pyinstaller
         shell: bash
+      - name: Verify Windows desktop dependencies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -c "import win32gui; print('pywin32/win32gui OK')"
       - name: Build single-file executable
         working-directory: host
         shell: bash

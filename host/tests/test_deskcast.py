@@ -28,10 +28,12 @@ from deskcast_host.tiles import (
     ALL_TILES,
     COLS,
     H,
+    MAX_TILES_PER_MSG,
     ROWS,
     TILE,
     W,
     build_msg,
+    pack_tiles,
     rect_tiles,
     tile_diff,
     to565,
@@ -63,6 +65,23 @@ def test_tile_diff_and_rect_tiles():
     assert len(band) == 180 and band == list(range(0, 6 * COLS))
     assert rect_tiles(10, 10, 10, 10) == [0, 1, COLS, COLS + 1]
     assert rect_tiles(-100, -100, W + 200, H + 200) == ALL_TILES
+
+
+def test_pack_tiles_row_runs():
+    assert MAX_TILES_PER_MSG == 16
+    batches = pack_tiles(ALL_TILES)
+    assert sum(len(b) for b in batches) == len(ALL_TILES)
+    assert all(1 <= len(b) <= MAX_TILES_PER_MSG for b in batches)
+    assert len(batches) == 40  # 20 rows * (16 + 14) tiles
+    for b in batches:
+        rows = {idx // COLS for idx in b}
+        cols = [idx % COLS for idx in b]
+        assert len(rows) == 1 and cols == list(range(cols[0], cols[0] + len(cols)))
+    # scattered small diff stays in one message
+    small = [0, 1, COLS + 5, ROWS * COLS - 1]
+    packed = pack_tiles(small)
+    assert len(packed) == 1 and packed[0] == small
+    assert pack_tiles([]) == []
 
 
 def test_build_msg_roundtrip():
@@ -201,6 +220,48 @@ def test_device_address_normalize_and_configure(tmp_path):
     asyncio.run(run())
 
 
+def test_device_info_and_reboot(tmp_path):
+    agent = Agent(fps=5, settings_path=tmp_path / "deskcast.json")
+    agent.device_address = "192.168.1.50"
+    calls = []
+
+    def fake_request(base_url, path, payload=None, timeout=4.0):
+        calls.append((base_url, path, payload))
+        if path == "/config":
+            return {"ok": True, "status": 200, "data": {"name": "DeskCast", "fw": "v0.3.0",
+                                                       "host": "192.168.1.20", "port": 8098,
+                                                       "ip": "192.168.1.50", "ap": "DeskCast-1234"}}
+        return {"ok": True, "status": 200, "data": {"ok": True}}
+
+    async def run():
+        agent._device_request = fake_request  # type: ignore[method-assign]
+        info = await agent.get_device_info()
+        assert info["ok"] and info["device"]["ap"] == "DeskCast-1234"
+        assert info["device"]["address"] == "192.168.1.50"
+        rb = await agent.reboot_device()
+        assert rb == {"ok": True, "address": "192.168.1.50"}
+        assert calls[0] == ("http://192.168.1.50", "/config", None)
+        assert calls[1] == ("http://192.168.1.50", "/reboot", {})
+
+    asyncio.run(run())
+
+
+def test_jpeg_encoding_mode(tmp_path):
+    cfg_path = tmp_path / "deskcast.json"
+    agent = Agent(fps=5, settings_path=cfg_path)
+    img = Image.new("RGB", (W, H), (10, 20, 30))
+    data = Agent._encode_jpeg(img, 40)
+    assert data is not None and data[:2] == b"\xff\xd8" and len(data) <= 14800
+    st = agent.set_encoding("jpeg", 35)
+    assert st["encoding"] == {"mode": "jpeg", "quality": 35}
+    saved = load_settings(cfg_path)
+    assert saved["encoding"] == "jpeg" and saved["jpeg_quality"] == 35
+    st = agent.set_encoding("tiles")
+    assert st["encoding"]["mode"] == "tiles"
+    with pytest.raises(ValueError):
+        agent.set_encoding("bad")
+
+
 def test_http_api(tmp_path):
     agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
     app = create_app(agent)
@@ -208,6 +269,8 @@ def test_http_api(tmp_path):
         r = client.get("/")
         assert r.status_code == 200 and "DeskCast" in r.text
         assert "/api-docs" in r.text and "theme-toggle" in r.text and "dev-addr" in r.text
+        assert "win-preview" in r.text and "btn-dev-reboot" in r.text
+        assert "btn-touch-cal" not in r.text
         r = client.get("/api-docs")
         assert r.status_code == 200 and "通知推送" in r.text and "/api/notify" in r.text
         r = client.get("/style.css")
@@ -231,9 +294,13 @@ def test_http_api(tmp_path):
         assert r.status_code == 400
         r = client.post("/api/source", json={"mode": "window"})
         assert r.status_code == 400
+        r = client.post("/api/encoding", json={"mode": "bogus"})
+        assert r.status_code == 400
+        r = client.post("/api/encoding", json={"mode": "jpeg", "quality": 35})
+        assert r.status_code == 200 and r.json()["status"]["encoding"]["mode"] == "jpeg"
+        r = client.post("/api/encoding", json={"mode": "tiles"})
+        assert r.status_code == 200 and r.json()["status"]["encoding"]["mode"] == "tiles"
 
-        r = client.post("/api/device/calibrate")
-        assert r.status_code == 200 and r.json()["delivered"] == 0
         r = client.get("/api/settings")
         assert r.status_code == 200 and "device_address" in r.json() and r.json()["listen_port"] == 8098
         r = client.post("/api/device/connect", json={"address": "ftp://192.168.1.50"})
@@ -249,6 +316,12 @@ def test_http_api(tmp_path):
 
         assert "logs" in client.get("/api/logs").json()
         assert "windows" in client.get("/api/windows").json()
+        r = client.get("/api/device/info")
+        assert r.status_code == 502
+        r = client.post("/api/device/reboot")
+        assert r.status_code == 502
+        r = client.get("/api/window/preview", params={"window_id": ""})
+        assert r.status_code == 503
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Linux/X11 source test")

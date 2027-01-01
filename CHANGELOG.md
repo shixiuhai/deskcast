@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.3.0 (2027-01-01)
+
+### 精简固件 + BOOT 配网（移除触摸）
+- **归档触摸**：v0.2.3 的 XPT2046 驱动、4 点校准、屏上 WiFi/状态/NTP UI 整体保存在分支 `archive/touch-ui-v0.2.3`（tag `v0.2.3`）；v0.3.0 固件移除全部触摸代码、右上角「WiFi 设置」按钮及主机 `/api/device/calibrate` 与 Web 触摸校准入口
+- **精简固件**：RAM 20.3% / Flash 69.4%；只保留 WiFi/BOOT 配网、瓦片+JPEG 渲染、通知浮层、设备 HTTP
+- **BOOT 配网门户完善**：长按 BOOT 2.5s 开 `DeskCast-XXXX` 热点（先停 WS/断 STA）；响应式页面含 2.4G 扫描去重排序、手动 SSID、密码显示/隐藏、主机 IP/端口/设备名、连接进度与结果；成功页显示 IP 后保留热点 1.8s 再关闭
+- **NVS 持久化策略**：新 WiFi/主机配置先暂存 RAM，STA 真正连接成功后才写入 NVS；失败（15s 超时）或取消保留旧密钥/旧配置；实测错误密码失败后旧配置仍可重连、干净固件（无 secrets.h）复位后凭 NVS 连接成功
+- **设备 HTTP**：`GET /config` 新增 `ap` 热点名；`POST /config` 支持改设备名；新增 `POST /reboot`（先回包 400ms 后重启，修复重启接口超时）
+
+### 投屏/屏幕优化
+- **修复宽瓦片花屏/残影**：连续瓦片合并用固定行跨度 `stageBuf` 暂存、结束时按实际宽度紧凑拷贝再 `pushImage`（此前行距变化导致整屏错位/乱码）；SPI 保持 27MHz
+- **JPEG 视频模式**：新增二进制帧 type=0x03（整帧 JPEG ≤14.8KB，主机自适应降质量），固件 `lcd.drawJpg` 解码；全屏高变化 30fps 基准实测 7–8fps（接近 SPI 整屏上限）
+- 瓦片消息上限 16 块（约 8.2KB），主机 `pack_tiles` 行内连续打包；设备端合并宽 `pushImage`
+- 抓屏缩放改 BICUBIC；WiFi 各路径强制关闭省电（`setSleep(false)` + `esp_wifi_set_ps(WIFI_PS_NONE)`）
+
+### Windows 窗口修复
+- 根因：Windows exe 未安装 `pywin32`，`win32gui=None` 时静默返回空列表；`requirements.txt` 增加 `pywin32>=306 ; sys_platform == "win32"`，缺失时明确报错，CI 构建前校验 `import win32gui`
+- 窗口枚举过滤 `WS_EX_TOOLWINDOW`、UWP 挂起窗口（`DWMWA_CLOAKED`）、最小化/过小/系统窗口；窗口坐标用 DWM 扩展边框，启动设置 DPI 感知；窗口几何缓存 0.25s
+
+### Web 控制台/API
+- 「设备与网络」面板：设备信息（名称/固件/IP/回连主机/配网热点名）、刷新、重启、BOOT 配网步骤、配置路径
+- 显示器截图每 2s 自动刷新；窗口下拉选中后在截图上高亮并显示每 2s 刷新的窗口实时预览（新接口 `GET /api/window/preview`）
+- 操作反馈 toast：应用投屏、投此窗口、连接设备、重启、通知、OTA、刷新窗口/设备信息、切换编码均即时提示
+- 新增 `POST /api/encoding`（tiles/jpeg）与视频模式开关、FPS 预设按钮；API 文档同步（移除触摸、加入设备信息/重启/编码/窗口预览）
+- 关键代码补充中文注释；pytest 15 项通过
+
 ## v0.2.3 (2027-01-01)
 
 ### 新增
