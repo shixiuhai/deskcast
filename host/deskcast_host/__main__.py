@@ -20,6 +20,7 @@ import sys
 import threading
 import urllib.request
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 from PIL import Image, ImageDraw
@@ -69,7 +70,13 @@ def _notify_cli(argv: list[str]) -> int:
 
 
 def _tray_image() -> Image.Image:
-    """Generate the tray icon (no external asset files needed)."""
+    """托盘图标：优先使用打包的 assets/deskcast.png，缺失时用代码绘制兜底。"""
+    asset = Path(__file__).resolve().parent.parent / "assets" / "deskcast.png"
+    try:
+        if asset.exists():
+            return Image.open(asset).convert("RGBA").resize((64, 64), Image.LANCZOS)
+    except Exception:
+        pass
     img = Image.new("RGB", (64, 64), (11, 16, 32))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((6, 6, 58, 58), radius=12, fill=(23, 51, 90), outline=(76, 194, 255), width=3)

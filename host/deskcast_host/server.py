@@ -13,6 +13,7 @@ from deskcast_host.dbus_notify import DbusNotificationListener
 from deskcast_host.sources import SourceError, list_monitors, list_windows, screenshot_png, window_png
 
 WEB_DIR = Path(__file__).parent / "web"
+ASSETS_DIR = Path(__file__).parent.parent / "assets"
 
 
 def create_app(agent: Agent) -> FastAPI:
@@ -41,6 +42,22 @@ def create_app(agent: Agent) -> FastAPI:
     @app.get("/theme.js")
     async def theme_js() -> Response:
         return Response((WEB_DIR / "theme.js").read_text(encoding="utf-8"), media_type="application/javascript")
+
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        p = ASSETS_DIR / "deskcast.ico"
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="icon missing")
+        return Response(p.read_bytes(), media_type="image/x-icon",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/icon.png")
+    async def icon_png() -> Response:
+        p = ASSETS_DIR / "deskcast.png"
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="icon missing")
+        return Response(p.read_bytes(), media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
     @app.websocket("/ws/device")
     async def ws_device(ws: WebSocket) -> None:

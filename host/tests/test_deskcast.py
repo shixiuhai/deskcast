@@ -279,6 +279,10 @@ def test_http_api(tmp_path):
         assert r.status_code == 200 and "--bg" in r.text
         r = client.get("/theme.js")
         assert r.status_code == 200 and "deskcast-theme" in r.text
+        r = client.get("/favicon.ico")
+        assert r.status_code == 200 and r.content[:4] == b"\x00\x00\x01\x00"
+        r = client.get("/icon.png")
+        assert r.status_code == 200 and r.content[:8] == b"\x89PNG\r\n\x1a\n"
         r = client.get("/api/status")
         assert r.status_code == 200
         assert r.json()["source"]["mode"] == "pattern"

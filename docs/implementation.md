@@ -14,7 +14,7 @@
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
   - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.3.2`）：
+- 主机端（`host/deskcast_host`，版本 `0.3.3`；固件仍为 `v0.3.2`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、OTA、亮/暗主题、操作 toast 提示
@@ -171,7 +171,8 @@ deskcast/
     ├── deskcast_host/
     │   ├── __init__.py __version__ / __main__.py CLI/托盘/deskcast.json 初始化
     │   ├── agent.py            帧生产、设备会话、瓦片/JPEG 发送、通知、设备地址/信息/重启、OTA
-    │   ├── settings.py         deskcast.json 读写
+    │   ├── assets/             应用图标 deskcast.ico / deskcast.png（托盘/favicon/Windows exe）
+│   ├── settings.py         deskcast.json 读写
     │   ├── server.py           FastAPI 路由 + WebSocket + 页面/静态资源
     │   ├── sources.py          Pattern/Region/Window + Windows DWM/DPI + xdotool + window_png
     │   ├── dbus_notify.py      Linux 通知监听

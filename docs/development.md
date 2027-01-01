@@ -20,6 +20,7 @@ deskcast/
 └── host/
     ├── requirements.txt          运行依赖（Windows 条件安装 pywin32）
     ├── requirements-dev.txt      测试 + pystray + PyInstaller
+    ├── assets/                   应用图标 deskcast.ico / deskcast.png（Windows exe 图标、托盘、favicon）
     ├── deskcast_main.py          PyInstaller 入口
     ├── scripts/build_linux.sh / build_windows.ps1
     ├── deskcast_host/
@@ -247,7 +248,7 @@ pio run -d firmware/tft_bringup
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.2`；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.3`（主机端图标更新；固件仍为 v0.3.2）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布

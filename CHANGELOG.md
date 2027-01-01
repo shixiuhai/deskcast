@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.3 (2027-01-01)
+
+### 应用图标
+- 新增 `host/assets/deskcast.ico`（16–256 多尺寸）与 `deskcast.png`：Windows 单文件 exe 通过 PyInstaller `--icon` 嵌入应用图标；托盘图标优先使用该 PNG；Web 控制台与 API 文档页新增 favicon/apple-touch-icon
+- 打包脚本 `build_linux.sh`/`build_windows.ps1` 与 CI 统一带上 `assets/`，Windows CI 带 `--icon assets/deskcast.ico`
+- 固件无改动（仍为 `v0.3.2`）；主机端版本 `0.3.3`；pytest 15 项通过
+
 ## v0.3.2 (2027-01-01)
 
 ### 投屏流畅度

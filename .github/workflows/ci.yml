@@ -54,9 +54,11 @@ jobs:
         include:
           - os: ubuntu-latest
             sep: ':'
+            icon: ''
             artifact: deskcast-host-linux
           - os: windows-latest
             sep: ';'
+            icon: 'assets/deskcast.ico'
             artifact: deskcast-host-windows
     runs-on: ${{ matrix.os }}
     steps:
@@ -75,9 +77,13 @@ jobs:
         working-directory: host
         shell: bash
         run: |
+          ICON_ARGS=()
+          if [ -n "${{ matrix.icon }}" ]; then ICON_ARGS=(--icon "${{ matrix.icon }}"); fi
           python -m PyInstaller --noconfirm --clean --onefile \
             --name deskcast-host \
+            "${ICON_ARGS[@]}" \
             --add-data "deskcast_host/web${{ matrix.sep }}deskcast_host/web" \
+            --add-data "assets${{ matrix.sep }}assets" \
             deskcast_main.py
       - uses: actions/upload-artifact@v4
         with:

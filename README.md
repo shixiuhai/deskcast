@@ -32,7 +32,7 @@ ESP32 + 3.5 寸 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通�
 
 > 主机端和 ESP32 必须在同一个局域网/子网（例如 `192.168.1.0/24`），路由器不要开 AP 客户端隔离。配网门户只在长按 BOOT 时开启，连接失败不会自动开热点（设备只会在后台每 10 秒重试已保存的 WiFi）。
 
-## 当前已实现（v0.3.2）
+## 当前已实现（v0.3.3）
 
 - **瓦片投影（清晰模式）**：主机抓屏 → 16×16 RGB565 差分 → WebSocket 二进制帧 → ESP32 固定行跨度暂存后按行紧凑合并宽 `pushImage` 直写（无整帧缓冲；v0.3.2 修复行距 bug 造成的错位/残影）；静止零流量，keyframe 600 块 / 40 条消息（约 309KB）。
 - **自动编码（默认）**：小变化只发 16×16 瓦片（静态文字 1:1 清晰）；一次变化 >90 块瓦片（滚动网页/翻页/视频）自动改发整帧 JPEG，整屏一次更新，**不再从上到下慢刷**。JPEG 质量优先：默认 q55，优先 ≤10KB，**质量下限 25**，WS 单帧硬上限 14.8KB；ESP32 用 `drawJpg` 解码。也可手动选「瓦片（最清晰）」或「视频（JPEG）」；SPI 默认 40MHz。
@@ -47,7 +47,7 @@ ESP32 + 3.5 寸 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通�
 - **通知**：`POST /api/notify`、CLI `notify` 子命令、Linux D-Bus 监听（`--notify-listen`）；设备顶部 96px 中文浮层（`efontCN_16`），超时或短按 BOOT 关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
 - **配网**：BOOT 长按 2.5s 开 `DeskCast-XXXX` 热点 + 192.168.4.1 响应式页面（扫描 2.4G 列表、密码显示/隐藏、手动 SSID、连接进度/结果提示）；NVS 持久化，连接成功才写入，失败保留旧配置。
 - **设备地址配置**：`POST /api/device/connect` 经设备 HTTP `POST /config` 推送主机地址；设备 `/config` 同时支持改名；`POST /reboot` 重启设备；OTA 走 `/api/ota` → 设备 `/ota`。
-- **桌面集成**：托盘（pystray，`--no-tray` 可关）；PyInstaller 单文件（Windows 由 CI 构建，Linux 可用 `scripts/build_linux.sh`）。
+- **桌面集成**：托盘（pystray，`--no-tray` 可关）；PyInstaller 单文件（Windows 由 CI 构建并嵌入 `assets/deskcast.ico` 应用图标，Linux 可用 `scripts/build_linux.sh`；Web 控制台/API 文档页同步使用 favicon 与托盘图标）。
 - **测试/CI**：`pytest` 15 项通过；GitHub Actions 构建固件 + pytest + Linux/Windows 单文件（Windows 构建前检查 `win32gui` 可用）。
 
 ### 已归档：触摸 UI
