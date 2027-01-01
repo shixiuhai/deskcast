@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from deskcast_host import __version__
 from deskcast_host.agent import Agent
 from deskcast_host.dbus_notify import DbusNotificationListener
 from deskcast_host.sources import SourceError, list_monitors, list_windows, screenshot_png
@@ -15,7 +16,7 @@ WEB_DIR = Path(__file__).parent / "web"
 
 
 def create_app(agent: Agent) -> FastAPI:
-    app = FastAPI(title="DeskCast", version="0.1.0")
+    app = FastAPI(title="DeskCast", version=__version__)
 
     @app.on_event("startup")
     async def _startup() -> None:  # pragma: no cover - framework hook
@@ -28,6 +29,18 @@ def create_app(agent: Agent) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
         return (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    @app.get("/api-docs", response_class=HTMLResponse)
+    async def api_docs() -> str:
+        return (WEB_DIR / "api.html").read_text(encoding="utf-8")
+
+    @app.get("/style.css")
+    async def style_css() -> Response:
+        return Response((WEB_DIR / "style.css").read_text(encoding="utf-8"), media_type="text/css")
+
+    @app.get("/theme.js")
+    async def theme_js() -> Response:
+        return Response((WEB_DIR / "theme.js").read_text(encoding="utf-8"), media_type="application/javascript")
 
     @app.websocket("/ws/device")
     async def ws_device(ws: WebSocket) -> None:
@@ -121,6 +134,21 @@ def create_app(agent: Agent) -> FastAPI:
         """Ask the device to enter interactive touch calibration."""
         delivered = await agent.send_command("touch_cal")
         return {"ok": True, "delivered": delivered}
+
+    @app.get("/api/settings")
+    async def api_settings() -> dict:
+        return agent.settings
+
+    @app.post("/api/device/connect")
+    async def api_device_connect(request: Request) -> dict:
+        """Push this host's WebSocket address to an ESP32 at the given IP/hostname."""
+        data = await request.json()
+        try:
+            return await agent.configure_device(str(data.get("address") or ""))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except RuntimeError as e:
+            raise HTTPException(status_code=502, detail=str(e))
 
     @app.post("/api/ota")
     async def api_ota(request: Request) -> dict:

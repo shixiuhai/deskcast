@@ -19,7 +19,7 @@
 | 项 | 现状 |
 |---|---|
 | 主控 | ESP32-D0WD-V3 rev3.0，双核 240MHz，**4MB Flash，无 PSRAM**，30-pin DevKit V1，CP2102 USB-UART |
-| 屏幕 | 3.5" 480×320 SPI TFT，14 pin 排针（VCC/GND/CS/RESET/DC/RS/SDI(MOSI)/SCK/LED/SDO(MISO) + 触摸 T_CLK/T_CS/T_DIN/T_DO/T_IRQ），XPT2046 触摸，驱动 IC 待读 ID（ILI9488 或 ST7796） |
+| 屏幕 | 3.5" 480×320 SPI TFT（`480x320 V1.0` 红板），14 pin 排针（显示 VCC/GND/CS/RESET/DC/RS/SDI(MOSI)/SCK/LED/SDO(MISO) + 触摸 T_CLK/T_CS/T_DIN/T_DO/T_IRQ）；驱动 IC 实测为 **ILI9488**（invert=0，SPI 27MHz），触摸 **XPT2046** 走独立 HSPI，全部接线见 [wiring.md](wiring.md) |
 | 喇叭 | 绿板小功放/播放模块，丝印未确认（MAX98357 / PAM8403 / DFPlayer 三者接法不同） |
 | 按键 | BOOT = GPIO0（可当用户键），EN = 复位 |
 | 原固件 | 已整片备份（wifi_densepose_csi_node，4MB）；烧 DesCast 会覆盖 |
@@ -66,7 +66,7 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
 
 **共同**
 
-- **H-01 形态**：**Windows 与 Linux 完全同形态——单个可点击的托盘可执行文件**（PyInstaller 打包，双击运行、托盘图标；**不依赖 systemd 等后台服务**）。启动后内置 HTTP/WebSocket 服务（默认 `:8098`），**所有平台的二进制都支持浏览器 Web 管理台**（管理入口统一，托盘只做快捷方式）。Linux 可选放一个 `.desktop` 到 `~/.config/autostart` 做用户级开机自启；无桌面环境用 `--no-tray` 前台跑服务/API/通知。配置：`%APPDATA%\DeskCast` / `~/.config/deskcast`。
+- **H-01 形态**：**Windows 与 Linux 完全同形态——单个可点击的托盘可执行文件**（PyInstaller 打包，双击运行、托盘图标；**不依赖 systemd 等后台服务**）。启动后内置 HTTP/WebSocket 服务（默认 `:8098`），**所有平台的二进制都支持浏览器 Web 管理台**（管理入口统一，托盘只做快捷方式）。Linux 可选放一个 `.desktop` 到 `~/.config/autostart` 做用户级开机自启；无桌面环境用 `--no-tray` 前台跑服务/API/通知。配置：运行目录下的 `deskcast.json`（首次启动生成，记录 ESP32 地址、fps；随目录迁移）。
 - **H-02 Web 控制台**（默认 `0.0.0.0:8098`，可选 token）：设备列表/状态、投屏源选择 + 预览、开始/停止、通知测试/历史、设置、OTA、日志。
 - **H-03 投屏源（Web 控制台里选择/管理）**：
   - 桌面/显示器：Web 控制台列出所有显示器和当前打开的窗口；选择显示器后截屏预览、拖框选区；「控制连接哪些窗口或桌面」都在网页里完成。
@@ -84,6 +84,7 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
 - **H-08 安装/防火墙**：两端都是绿色单文件，下载即用；Windows 首次运行提示或提供 `netsh` 放行 8098 TCP / 8099 UDP；Linux 给出 `ufw`/`firewall-cmd` 放行提示（或直接 `--no-firewall-check`）；不需要安装脚本/服务。
 - **H-09 多设备（P1）**：一个 Agent 接多块屏；v1 保证 1 块稳定。
 - **H-10 安全**：仅局域网；token 鉴权；不连外网；投屏默认手动启动，不自动开机即投。
+- **H-11 设备地址配置**：控制台填 ESP32 地址 → 主机经设备 HTTP `POST /config` 下发本机地址:端口 → 设备保存 NVS 并重连 WS；配置持久化到当前目录 `deskcast.json`。
 
 **平台适配**
 
@@ -104,6 +105,8 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
 - W-05 固件：设备信息、上传 .bin OTA、重启设备。
 - W-06 日志：最近日志实时查看。
 - **W-07 跨平台统一 Web 管理**：Windows / Linux 及未来其他平台的二进制启动后**都内置同一套 Web 管理台**（默认 `http://<主机IP>:8098`）；在浏览器里查看设备状态、选择/切换要投的显示器、桌面区域或窗口、发送通知、查看日志、设置与 OTA。托盘图标只是打开 Web 管理台的快捷入口。
+- **W-08 API 文档页**：控制台可跳转到 `/api-docs`，列出通知推送、投屏源、设备连接、状态日志、OTA、WebSocket 协议与调用示例。
+- **W-09 亮色 / 暗色主题**：切换并记忆偏好，默认跟随系统 `prefers-color-scheme`。
 
 ### 5.4 协议（P）
 

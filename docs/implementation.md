@@ -4,24 +4,25 @@
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.2.1）
+## 0. 当前状态快照（v0.2.2）
 
 - 硬件：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI TFT（14 pin 全接，含 XPT2046 触摸，独立 HSPI）；屏幕/背光/SPI 27MHz 已实测点亮（全屏填充 ~140ms）；触摸 4 点校准已实测并持久化到 NVS。
-- 固件（`firmware/deskcast_device`，flash 68.8% / 1.875MB app 分区，版本 `v0.2.1`）：
+- 固件（`firmware/deskcast_device`，flash 69.3% / 1.875MB app 分区，版本 `v0.2.2`）：
   - 2.4G WiFi STA（NVS 配置；编译期默认值来自可选 `secrets.h`）
   - WebSocket 客户端 + 16×16 RGB565 瓦片直写（LovyanGFX，无整帧缓冲）
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - SoftAP 配网门户（长按 BOOT 2.5s 或串口 `portal`）：`DeskCast-XXXX` / `http://192.168.4.1`，异步扫描 2.4G WiFi、保存 NVS、连上关 AP；连接失败只重试 STA
-  - 设备 HTTP（STA）`GET /`、`POST /ota`（Update 库写入 OTA 分区后重启）
+  - 设备 HTTP（STA）`GET /`、`GET/POST /config`（接收主机地址并重连 WS）、`POST /ota`（Update 库写入 OTA 分区后重启）
   - **触摸**（XPT2046，HSPI 1MHz）：Web/串口触发 4 点校准，参数存 NVS `deskcast/tcal`；点按关闭通知浮层
   - 串口调试命令：`status` / `portal` / `reboot` / `cal`
-- 主机端（`host/deskcast_host`，版本 `0.2.1`）：
+- 主机端（`host/deskcast_host`，版本 `0.2.2`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098`（唯一管理入口）
   - 源：测试画面 / 显示器区域（mss）/ **按窗口跟随抓屏**（X11 `xdotool`、Windows `pywin32`）
-  - Web 控制台：设备状态、实时预览、显示器截图拖拽框选、**窗口下拉选择**、通知、日志、**OTA 上传**、**触摸校准**
+  - Web 控制台：**设备连接（ESP32 地址）**、设备状态、实时预览、显示器截图拖拽框选、**窗口下拉选择**、通知、日志、**OTA 上传**、**触摸校准**、**亮/暗主题**；独立 **API 文档页** `/api-docs`
   - 通知入口：`POST /api/notify`、CLI `notify`、Linux D-Bus 监听（`--notify-listen`）
   - 托盘模式（`pystray`，`--no-tray` 关闭）+ PyInstaller 单文件（Linux 已构建验证，Windows 由 CI 构建）
-  - 单元/接口测试 11 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 打包）
+  - 配置文件 `deskcast.json`（当前执行目录，首次启动生成，保存 ESP32 地址与 fps）
+  - 单元/接口测试 12 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 打包）
 - 硬件/后续项：提示音（喇叭未接）、Wayland portal、Windows MSIX 通知、token 鉴权、UDP 发现、多设备切换 UI 见 §8。
 
 ## 1. 设计思路
@@ -96,6 +97,19 @@
 - 使用：主循环每 30ms 轮询 `lcd.getTouch()`，上升沿记录 `[TOUCH] tap x= y=`；有通知浮层时点击触发 `dismissToast("dismissed")`（`notify_ack` + 顶部 96px 刷新）。配网门户激活时暂停触摸轮询。
 - 已知边界：`calibrateTouch()` 是阻塞式 4 点采样，校准期间主循环停转、WS/串口短暂无响应；点完自动恢复。
 
+### 1.12 设备地址配置与配置文件（v0.2.2）
+
+- **为什么需要**：ESP32 是 WebSocket 客户端，回连地址存在设备 NVS；换电脑/换 IP 后不该再让用户去手机上连配网热点。现在在主机端控制台「设备连接」里填 ESP32 的 IP 即可。
+- **流程**：`POST /api/device/connect` → `Agent._normalize_device_address()` 校验地址 → 用 UDP 路由探测本机到设备的出口 IP（`_local_ip_for`）→ 请求设备 `POST http://<esp32>/config`，body `{"host": <本机IP>, "port": <监听端口>}` → 固件 `saveHostConfig()` 写 NVS `host/port`，置 `requestWsReconnect`；主循环断开旧 WS 后 `startWs()` 立即回连；主机 1s 内看到新 `hello`。
+- **配置持久化**：`deskcast.json` 在当前执行目录生成（`settings.py::ensure_settings_file` 由 CLI 启动时调用），字段 `device_address`、`fps`；Web 修改设备地址/帧率时写回。迁移目录时带上该文件即可。设备离线且未连接时，OTA 也可退回使用已配置地址。
+- **失败处理**：地址格式非法返回 400；设备不可达/不在同网段/HTTP 非 200 返回 502 并在日志里给出原因；不会覆盖已保存的地址（成功后才写入）。
+
+### 1.13 Web 控制台主题与 API 文档（v0.2.2）
+
+- 样式抽到 `web/style.css`，用 CSS 变量定义暗色/亮色两套配色；`web/theme.js` 在 `<head>` 同步执行，按 `localStorage.deskcast-theme` 或系统 `prefers-color-scheme` 设置 `<html data-theme>`，避免闪烁；控制台与 API 文档页共用。
+- 新增 `web/api.html`（`/api-docs`）：侧栏目录 + 接口说明 + 可复制代码块，覆盖通知推送、投屏源、设备连接、设备控制、状态/日志、OTA、WebSocket 协议、设备 HTTP 与 Python/JS/命令行示例；控制台顶栏和通知面板都有入口。
+- 所有页面纯静态内嵌，无外部 CDN 依赖，离线局域网可用。
+
 ## 2. 架构图
 
 ```
@@ -127,7 +141,7 @@
 │  WebSocket client（Links2004，禁用客户端心跳，服务端 ping）                          │
 │  handleTiles: 8B 头 → 16×16 RGB565 → lcd.pushImage（ILI9488, SPI 27MHz）            │
 │  handleText : notify → efontCN_16 顶部浮层（96px）；dismiss → notify_ack+refresh_rect│
-│  设备 HTTP :80：GET /（版本）/ POST /ota（Update → 重启）                            │
+│  设备 HTTP :80：GET /（版本）/ GET|POST /config（主机地址）/ POST /ota（Update→重启） │
 │  触摸：XPT2046 HSPI（25/26/33/34）+ 4 点校准 NVS；点按关通知                        │
 │  状态：每 5s 发 heap/rssi/rx_tiles/seq                                               │
 └────────────────────────────────────────────────────────────────────────────────────┘
@@ -146,7 +160,7 @@ deskcast/
 │   └── wiring.md               3.5" TFT ↔ ESP32 实测接线表
 ├── firmware/
 │   ├── tft_bringup/            屏幕点亮诊断（ILI9488/ST7796 × invert 轮换）
-│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/触摸/配网/OTA）
+│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/触摸/配网/OTA/地址配置）
 │       ├── platformio.ini      espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv      OTA 双 app 各 1.875MB
 │       ├── include/secrets.example.h
@@ -158,13 +172,14 @@ deskcast/
     │   ├── __main__.py         CLI / 托盘 / --notify-listen
     │   ├── agent.py            帧生产、设备会话、瓦片发送、通知、OTA、日志
     │   ├── server.py           FastAPI 路由 + WebSocket
+    │   ├── settings.py         deskcast.json 读取/写入
     │   ├── sources.py          Pattern/Region/Window + 显示器/窗口枚举/截屏
     │   ├── dbus_notify.py      Linux 桌面通知监听（dbus-monitor 解析）
     │   ├── pattern.py          内置测试画面
     │   ├── tiles.py            RGB565 / 16×16 差分 / rect_tiles / 打包
-    │   └── web/index.html      Web 控制台（原生 JS）
+    │   └── web/                index.html 控制台 / api.html API 文档 / style.css / theme.js
     ├── tools/test_window.py    480×320 动画测试窗口
-    └── tests/test_deskcast.py  11 项 pytest 单测/API 测试
+    └── tests/test_deskcast.py  12 项 pytest 单测/API 测试
 ```
 
 ## 4. 需求 → 实现对照
@@ -191,8 +206,8 @@ deskcast/
 
 | 需求 | 实现位置 | 状态 / 说明 |
 |---|---|---|
-| H-01 形态/托盘/单文件 | `__main__.py`、`deskcast_main.py`、`scripts/build_*` | ✅ Linux PyInstaller 单文件已构建运行验证；托盘 pystray（`--no-tray` 可关）；Windows 由 `build_windows.ps1` / CI 构建 |
-| H-02 Web 控制台 | `server.py` + `web/index.html` | ✅ 状态/预览/显示器框选/窗口选择/通知/日志/OTA/触摸校准 |
+| H-01 形态/托盘/单文件 | `__main__.py`、`deskcast_main.py`、`scripts/build_*` | ✅ Linux/Windows PyInstaller 单文件（CI 构建并附 Release）；托盘 pystray（`--no-tray` 可关）；`deskcast.json` 生成于执行目录 |
+| H-02 Web 控制台 | `server.py` + `web/index.html` | ✅ 设备连接/状态/预览/显示器框选/窗口选择/通知/日志/OTA/触摸校准 |
 | H-03 投屏源 | `sources.py`；`/api/source`、`/api/windows` | ✅ 测试画面、区域（mss）、窗口跟随（xdotool / pywin32）；Xvfb 实测窗口列举与窗口源；Wayland portal ⏳ |
 | H-04 瓦片增量 | `tiles.py`、`agent.py::_send_loop` | ✅ keyframe/差分/8 块分批/强制刷新区域 |
 | H-05 节拍 | `Agent.set_fps`、producer | ✅ 1–30fps |
@@ -201,7 +216,10 @@ deskcast/
 | H-08 安装/防火墙 | `development.md` 发布/排查章节 | 🟡 文档给出 netsh/ufw 提示；安装包 ⏳ |
 | H-09 多设备 | `devices` 字典 | 🟡 服务端支持多会话；Web 暂展示第一台 |
 | H-10 安全 | — | ⏳ token 鉴权未做（当前仅局域网） |
+| H-11 设备地址配置 | `agent.py::configure_device`、固件 `POST /config`、`settings.py` | ✅ 控制台填 ESP32 IP → 推本机地址 → 设备重连；`deskcast.json` 持久化；端到端实测 |
 | W-01~W-06 | `web/index.html` | ✅ 状态/预览/源/窗口/通知/日志/OTA/触摸校准；设置页 ⏳ |
+| W-08 API 文档页 | `web/api.html`（`/api-docs`）、`server.py` | ✅ 通知推送/投屏/设备连接/OTA/WS 协议/示例，带复制按钮 |
+| W-09 亮/暗主题 | `web/style.css`、`web/theme.js` | ✅ 顶栏切换、记忆偏好、默认跟随系统 |
 | W-07 跨平台统一 Web 管理 | `server.py` 内嵌静态页 | ✅ 每个平台二进制启动同一控制台 |
 
 ### 协议（P）
@@ -212,9 +230,9 @@ deskcast/
 | P-02 握手 | `hello`（含 `fw` 版本）+ `hello_ack` | ✅ |
 | P-03 瓦片帧 | `tiles.py::build_msg` ↔ `handleTiles` | ✅ |
 | P-04 通知 | `notify` + `notify_ack` | ✅ |
-| P-05 控制 | `refresh_rect`；`{"type":"cmd","name":"touch_cal"}`；OTA 走设备 HTTP `/ota` | 🟡 触摸校准已用；亮度/翻页指令 ⏳ |
+| P-05 控制 | `refresh_rect`；`{"type":"cmd","name":"touch_cal"}`；设备 HTTP `/config` 更新时间主机地址；OTA 走设备 HTTP `/ota` | 🟡 触摸校准/地址配置已用；亮度/翻页指令 ⏳ |
 | P-06 发现 | — | ⏳ |
-| P-07 版本化 | hello `proto:1` / `fw: v0.2.1` | 🟡 版本显示；不兼容拒绝 ⏳ |
+| P-07 版本化 | hello `proto:1` / `fw: v0.2.2` | 🟡 版本显示；不兼容拒绝 ⏳ |
 
 ## 5. 协议与 API 速查
 
@@ -223,7 +241,7 @@ deskcast/
 设备 → 主机：
 
 ```json
-{"type":"hello","proto":1,"fw":"v0.2.1","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
+{"type":"hello","proto":1,"fw":"v0.2.2","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
 {"type":"status","heap":239000,"rssi":-30,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -250,6 +268,7 @@ count × { u16 tile_index | u8[512] RGB565 }      // tile_index = row*30 + col
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/` | Web 控制台页面 |
+| GET | `/api-docs` | 独立 API 文档页（/style.css、/theme.js 为共享静态资源） |
 | GET | `/api/status` | 设备列表/状态、当前源（region/window）、最近通知 |
 | GET | `/api/monitors` | 列出显示器 |
 | GET | `/api/windows` | 列出可见窗口（X11 xdotool / Windows pywin32） |
@@ -260,13 +279,17 @@ count × { u16 tile_index | u8[512] RGB565 }      // tile_index = row*30 + col
 | GET | `/api/notifications` | 通知历史（最近 50） |
 | GET | `/api/logs` | 内存日志（最近 200） |
 | POST | `/api/device/calibrate` | 下发 `{"type":"cmd","name":"touch_cal"}`，设备进入 4 点触摸校准 |
+| GET | `/api/settings` | 当前保存的设备地址、监听端口、配置文件路径 |
+| POST | `/api/device/connect` | `{address:"192.168.1.50"}` → 调设备 `POST /config` 下发本机地址并持久化 |
 | POST | `/api/ota` | 原始二进制固件 body → 转发设备 `POST http://<ip>/ota` |
 
 ### 5.3 设备 HTTP（STA 局域网）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/` | `{"device":"DeskCast","fw":"v0.2.1"}` |
+| GET | `/` | `{"device":"DeskCast","fw":"v0.2.2"}` |
+| GET | `/config` | 设备当前保存的主机地址/端口、名字、设备 IP |
+| POST | `/config` | `{"host":"192.168.1.20","port":8098}` → 保存 NVS 并重连 WS |
 | POST | `/ota` | multipart 固件上传（Update → 重启） |
 
 配网门户（仅 SoftAP 激活时 `192.168.4.1`）：`GET /`、`/scan`、`/config`、`/status`、`POST /save`。
@@ -302,12 +325,14 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 配网：另一台 Linux 连入 `DeskCast-XXXX` 拿 192.168.4.2；`/config`、`/scan`（24 个网络）、`/status` 正常；`POST /save` 后 `[PORTAL] WiFi OK` → `[PORTAL] AP closed` → `WS connected`，主机收到 hello。
 - OTA：`POST /api/ota`（1,352,464B）→ 设备 `[OTA] received ... upload ok, restarting` → 重启后 hello `fw=v0.2.1-ota`，主机自动重连。
 - 触摸（v0.2.1）：Web 触发「触摸校准」→ 主机日志 `指令 touch_cal -> 1 台设备` → 屏幕点完 4 点 → 设备请求全屏刷新（`refresh_rect (0,0,480,320) -> 600 块`）；复位后串口 `[TOUCH] calibration loaded from NVS`，3s 内重连 WS，说明校准参数已写入 NVS 并在重启后加载。
+- 设备地址配置（v0.2.2）：控制台 `POST /api/device/connect {"address":"<esp32-ip>"}` → 设备返回 `{"ok":true,"fw":"v0.2.2","host":"<主机IP>","port":8098}`；设备断开旧会话并在 ~1s 内以新会话 hello 重连；`deskcast.json` 写入 `device_address` 与 `fps`。
+- 配置文件（v0.2.2）：在空目录启动主机端后生成 `deskcast.json`（`{"device_address":"","fps":10}`），启动日志打印配置文件路径。
 - Linux 通知监听：`dbus-run-session` 私人总线上假 `org.freedesktop.Notifications` 服务 `Notify("TestApp","测试标题","测试正文")` → agent 收到通知。
 - 打包/服务：`dist/deskcast-host --no-tray --port 8099` 启动，`/api/status` 返回 `0.2.0`，`/` 返回控制台页面。
-- 单测：`pytest -q host/tests/test_deskcast.py` → **11 passed**（含 `/api/device/calibrate`）。
+- 单测：`pytest -q host/tests/test_deskcast.py` → **12 passed**（含 `/api-docs`、`/style.css`、`/theme.js`、设备地址校验与配置持久化）。
 - 踩坑：portal 毫秒计时下溢（改用 `millis() - ts`）；同步 `scanNetworks()` 阻塞门户（改异步+缓存）；Links2004 客户端心跳 ~3s 掉线（去心跳）；`deviceHttp` 忘记 `handleClient()`（已补）；PlatformIO 9.x 工具链过大（固定 6.13.0）；串口被其他程序占用。
 
-## 8. 已知限制 / 未纳入 v0.2.1
+## 8. 已知限制 / 未纳入 v0.2.2
 
 | 项 | 说明 |
 |---|---|
@@ -334,4 +359,4 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 公开仓库不提交：私有笔记、`include/secrets.h`、`.venv`、`.pio`、`host/build|dist`、日志、`esp32-probe/` 本机备份（见 `.gitignore`）。
 - 命名：目录/文件用功能语义名（`tft_bringup`、`deskcast_device`、`deskcast_host`）。
 - Python 导入：全部放文件顶部，使用包名绝对导入（`from deskcast_host.tiles import ...`）。
-- 注释：协议字段、瓦片/浮层/触摸/配网/OTA 关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。
+- 注释：协议字段、瓦片/浮层/触摸/配网/OTA/设备地址配置关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。

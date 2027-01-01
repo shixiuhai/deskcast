@@ -17,6 +17,7 @@ from deskcast_host.agent import Agent, DeviceSession
 from deskcast_host.dbus_notify import parse_dbus_monitor_block
 from deskcast_host.pattern import make_pattern_frame
 from deskcast_host.server import create_app
+from deskcast_host.settings import ensure_settings_file, load_settings
 from deskcast_host.sources import (
     PatternSource,
     SourceError,
@@ -106,9 +107,9 @@ def test_dbus_parser():
     assert parse_dbus_monitor_block([]) is None
 
 
-def test_agent_producer_sources_and_notifications():
+def test_agent_producer_sources_and_notifications(tmp_path):
     async def run():
-        agent = Agent(fps=30)
+        agent = Agent(fps=30, settings_path=tmp_path / "deskcast.json")
         agent.start(asyncio.get_running_loop())
         await asyncio.sleep(0.12)
         st = agent.status()
@@ -136,9 +137,9 @@ def test_agent_producer_sources_and_notifications():
     asyncio.run(run())
 
 
-def test_agent_send_notify_with_device():
+def test_agent_send_notify_with_device(tmp_path):
     async def run():
-        agent = Agent(fps=5)
+        agent = Agent(fps=5, settings_path=tmp_path / "deskcast.json")
         sent: list[tuple[str, str]] = []
 
         class FakeWS:
@@ -168,12 +169,51 @@ def test_agent_send_notify_with_device():
     asyncio.run(run())
 
 
-def test_http_api():
-    agent = Agent(fps=10)
+def test_device_address_normalize_and_configure(tmp_path):
+    cfg_path = tmp_path / "deskcast.json"
+    assert ensure_settings_file(cfg_path) == {"device_address": "", "fps": 10}
+    assert cfg_path.exists()
+    agent = Agent(fps=5, port=8099, settings_path=cfg_path)
+    assert agent.settings["device_address"] == "" and agent.settings["listen_port"] == 8099
+    assert agent.settings["config_path"] == str(cfg_path)
+    assert Agent._normalize_device_address("192.168.1.50") == ("http://192.168.1.50", "192.168.1.50", 80)
+    assert Agent._normalize_device_address("http://host.local:8080/") == ("http://host.local:8080", "host.local", 8080)
+    for bad in ("", "ftp://host", "192.168.1.50/x", "user@host", "bad host"):
+        with pytest.raises(ValueError):
+            Agent._normalize_device_address(bad)
+
+    async def run():
+        calls = []
+        agent._local_ip_for = lambda host, port: "192.168.1.20"  # type: ignore[method-assign]
+        agent._post_device_config = lambda base_url, host, port: (  # type: ignore[method-assign]
+            calls.append((base_url, host, port))
+            or {"ok": True, "status": 200, "response": "{}", "device": {"ok": True}}
+        )
+        result = await agent.configure_device("192.168.1.50")
+        assert result["ok"] and result["address"] == "192.168.1.50"
+        assert result["host"] == "192.168.1.20" and result["port"] == 8099
+        assert calls == [("http://192.168.1.50", "192.168.1.20", 8099)]
+        assert agent.settings["device_address"] == "192.168.1.50"
+        assert load_settings(cfg_path)["device_address"] == "192.168.1.50"
+        agent.set_fps(15)
+        assert load_settings(cfg_path)["fps"] == 15
+
+    asyncio.run(run())
+
+
+def test_http_api(tmp_path):
+    agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
     app = create_app(agent)
     with TestClient(app) as client:
         r = client.get("/")
         assert r.status_code == 200 and "DeskCast" in r.text
+        assert "/api-docs" in r.text and "theme-toggle" in r.text and "dev-addr" in r.text
+        r = client.get("/api-docs")
+        assert r.status_code == 200 and "通知推送" in r.text and "/api/notify" in r.text
+        r = client.get("/style.css")
+        assert r.status_code == 200 and "--bg" in r.text
+        r = client.get("/theme.js")
+        assert r.status_code == 200 and "deskcast-theme" in r.text
         r = client.get("/api/status")
         assert r.status_code == 200
         assert r.json()["source"]["mode"] == "pattern"
@@ -194,6 +234,14 @@ def test_http_api():
 
         r = client.post("/api/device/calibrate")
         assert r.status_code == 200 and r.json()["delivered"] == 0
+        r = client.get("/api/settings")
+        assert r.status_code == 200 and "device_address" in r.json() and r.json()["listen_port"] == 8098
+        r = client.post("/api/device/connect", json={"address": "ftp://192.168.1.50"})
+        assert r.status_code == 400
+        r = client.post("/api/device/connect", json={"address": "192.168.1.50/path"})
+        assert r.status_code == 400
+        r = client.post("/api/device/connect", json={"address": ""})
+        assert r.status_code == 400
         r = client.post("/api/ota", content=b"")
         assert r.status_code == 400
         r = client.post("/api/ota", content=b"1234")

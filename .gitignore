@@ -12,3 +12,4 @@ host/dist/
 # private / secrets (never commit)
 docs/private-notes.md
 firmware/**/include/secrets.h
+deskcast.json

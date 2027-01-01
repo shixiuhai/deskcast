@@ -29,7 +29,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.2.1"
+#define FW_VERSION "v0.2.2"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -132,6 +132,7 @@ static volatile bool wsConnected = false;
 static bool wsStarted = false;
 static unsigned long lastStatusMs = 0;
 static volatile bool requestTouchCalibration = false;
+static volatile bool requestWsReconnect = false;
 
 // --- persistent config (NVS namespace "deskcast") ---
 struct Config {
@@ -213,6 +214,15 @@ static void saveConfig(const String &ssid, const String &pass, const String &hos
   strlcpy(cfg.host, host.c_str(), sizeof(cfg.host));
   cfg.port = port ? port : 8098;
   if (name.length()) strlcpy(cfg.name, name.c_str(), sizeof(cfg.name));
+}
+
+static void saveHostConfig(const String &host, uint16_t port) {
+  prefs.begin("deskcast", false);
+  prefs.putString("host", host);
+  prefs.putUShort("port", port ? port : 8098);
+  prefs.end();
+  strlcpy(cfg.host, host.c_str(), sizeof(cfg.host));
+  cfg.port = port ? port : 8098;
 }
 
 // ============================================================ setup portal
@@ -414,6 +424,49 @@ static void setupDeviceHttpRoutes() {
   deviceHttp.on("/", HTTP_GET, []() {
     String s = String("{\"device\":\"DeskCast\",\"fw\":\"") + FW_VERSION + "\"}";
     deviceHttp.send(200, "application/json", s);
+  });
+  deviceHttp.on("/config", HTTP_GET, []() {
+    JsonDocument doc;
+    doc["device"] = "DeskCast";
+    doc["fw"] = FW_VERSION;
+    doc["name"] = cfg.name;
+    doc["host"] = cfg.host;
+    doc["port"] = cfg.port;
+    doc["ip"] = WiFi.localIP().toString();
+    String out;
+    serializeJson(doc, out);
+    deviceHttp.send(200, "application/json", out);
+  });
+  deviceHttp.on("/config", HTTP_POST, []() {
+    if (!deviceHttp.hasArg("plain")) {
+      deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"json required\"}");
+      return;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, deviceHttp.arg("plain"))) {
+      deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid json\"}");
+      return;
+    }
+    String host = String((const char *)(doc["host"] | ""));
+    int port = doc["port"].isNull() ? 8098 : (int)doc["port"];
+    host.trim();
+    if (host.length() == 0 || host.length() >= (int)sizeof(cfg.host) || host.indexOf(' ') >= 0) {
+      deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid host\"}");
+      return;
+    }
+    if (port <= 0 || port > 65535) port = 8098;
+    saveHostConfig(host, (uint16_t)port);
+    requestWsReconnect = true;
+    Serial.printf("[DEV] HTTP config saved host=%s:%u\n", cfg.host, cfg.port);
+    JsonDocument out;
+    out["ok"] = true;
+    out["device"] = "DeskCast";
+    out["fw"] = FW_VERSION;
+    out["host"] = cfg.host;
+    out["port"] = cfg.port;
+    String body;
+    serializeJson(out, body);
+    deviceHttp.send(200, "application/json", body);
   });
   deviceHttp.on("/ota", HTTP_POST, []() {
     bool ok = !Update.hasError();
@@ -844,8 +897,16 @@ void loop() {
     }
   }
 
-  // --- device HTTP server (OTA) ---
+  // --- device HTTP server (config + OTA) ---
   if (deviceHttpActive) deviceHttp.handleClient();
+  if (requestWsReconnect) {
+    requestWsReconnect = false;
+    ws.disconnect();
+    wsConnected = false;
+    wsStarted = false;
+    startWs();
+    Serial.printf("[DEV] WS reconnect -> %s:%u\n", cfg.host, cfg.port);
+  }
 
   // --- touch calibration request (from Web console cmd or serial "cal") ---
   if (requestTouchCalibration) {

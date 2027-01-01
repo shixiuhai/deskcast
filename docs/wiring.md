@@ -1,7 +1,8 @@
-# 3.5" TFT ↔ ESP32 接线（2027-01-01 实测点亮）
+# 3.5" TFT ↔ ESP32 接线（显示 + 触摸，完整版）
 
-状态：**已实测点亮**（2027-01-01）。之前“只有背光、没有画面”是跳线接错，按本表逐针重接后正常（不是驱动/供电问题）。
-面板：`480x320 V1.0` 红板，14-pin SPI，板载 XPT2046 触摸；驱动按 ILI9488 使用（`firmware/deskcast_device` 当前为 ILI9488 invert=0）。
+状态：**显示已实测点亮**（2027-01-01）；**触摸已接线、4 点校准与 NVS 保存已实测**（v0.2.1 起）。
+面板：`480x320 V1.0` 红板，14-pin SPI，驱动 IC **ILI9488**（invert=0，SPI 27MHz），板载 **XPT2046** 电阻触摸。
+固件引脚定义见 `firmware/deskcast_device/src/main.cpp` 顶部 `PIN_*` 常量；开发板为 ESP32 30-pin DOIT DevKit V1（USB 口为 CP2102）。
 
 ## 屏背面 14 针（丝印正着看，从左到右）
 
@@ -33,7 +34,26 @@
 | 14 | D22 | VP |
 | 15 | **D23** | EN |
 
-## 接线表（已验证）
+## 完整接线总表（显示 9 针 + 触摸 5 针，共 14 针）
+
+| 屏引脚（丝印） | 功能 | ESP32 丝印 | 物理位置（USB 朝上） | GPIO | 方向/说明 |
+|---|---|---|---|---|---|
+| 1 VCC | 电源 | **3V3** 或 **VIN**(5V) | 左列 1 / 右列 1 | — | 3.3V/5V 均可（板载 U1 稳压） |
+| 2 GND | 地 | **GND** | 左列 2 / 右列 2 | — | 必须共地 |
+| 3 CS | 显示片选 | **D4** | 左列 5 | GPIO4 | ESP32 输出 |
+| 4 RESET | 显示复位 | **TX2** | 左列 7 | GPIO17 | ESP32 输出（不是硬件 UART 用途） |
+| 5 DC/RS | 数据/命令选择 | **RX2** | 左列 6 | GPIO16 | ESP32 输出（接反会白屏/花屏） |
+| 6 SDI(MOSI) | 显示 SPI 数据入 | **D23** | 左列 15（最下面） | GPIO23 | VSPI MOSI，ESP32 输出 |
+| 7 SCK | 显示 SPI 时钟 | **D18** | 左列 9 | GPIO18 | VSPI SCLK，ESP32 输出 |
+| 8 LED | 背光控制 | **D32** | 右列 10 | GPIO32 | 经板上 Q1 三极管，ESP32 输出（当前常亮，可 PWM） |
+| 9 SDO(MISO) | 显示 SPI 数据出 | **D19** | 左列 10 | GPIO19 | VSPI MISO，输入（读屏 ID/保留） |
+| 10 T_CLK | 触摸 SPI 时钟 | **D25** | 右列 8（第 8 行右） | GPIO25 | HSPI SCLK，ESP32 输出 |
+| 11 T_CS | 触摸片选 | **D33** | 右列 9 | GPIO33 | ESP32 输出 |
+| 12 T_DIN | 触摸 SPI 数据入 | **D26** | 右列 7（第 7 行右） | GPIO26 | HSPI MOSI（ESP32→XPT2046），**不是接 D34** |
+| 13 T_DO | 触摸 SPI 数据出 | **D34** | 右列 12 | GPIO34 | HSPI MISO（XPT2046→ESP32），输入专用脚 |
+| 14 T_IRQ | 触摸中断（可选） | **D35** | 右列 11 | GPIO35 | 输入专用脚，可不接；驱动每 30ms 轮询 |
+
+## 接线表（显示 9 针，已验证）
 
 | 屏引脚 | 接 ESP32 丝印 | 位置 | GPIO |
 |---|---|---|---|
@@ -57,9 +77,23 @@
 | T_CS | D33 | GPIO33 | 触摸片选（输出） |
 | T_IRQ | D35 | GPIO35 | 可选；输入专用脚，不接则轮询（需模块上有上拉或外接 10k 到 3.3V） |
 
-- 显示 SPI 用 VSPI（18/19/23，27MHz），触摸用 HSPI（25/26/33/34，1MHz 左右），互不干扰；显示引脚不动。
+- 显示 SPI 用 VSPI（18/19/23，27MHz），触摸用 HSPI（25/26/33/34，1MHz 左右），两套总线互不干扰；显示引脚不动。
 - T_IRQ 可不接：驱动每 30ms 轮询一次 `getTouch()`，不依赖中断。
-- 剩余空闲脚：GPIO13、14、21、22、27、36、39（足够以后接 I2S 功放/喇叭）。
+- 触摸的 T_DIN / T_DO 方向最容易接反：T_DIN 接 ESP32 的输出脚 D26，T_DO 接 ESP32 的输入脚 D34。
+- 屏上 VCC/GND 先接 3V3 或 VIN 都可以；逻辑电平是 3.3V，SDI/SCK/CS/DC/RESET 等数据脚不要接 5V。
+
+## 引脚占用总览（ESP32 30-pin 全部接口）
+
+| 用途 | 引脚 |
+|---|---|
+| 显示 SPI（VSPI，27MHz） | SCK=GPIO18、MOSI=GPIO23、MISO=GPIO19、CS=GPIO4 |
+| 显示控制 | DC/RS=GPIO16（RX2 丝印）、RESET=GPIO17（TX2 丝印）、背光 LED=GPIO32 |
+| 触摸 SPI（HSPI，1MHz） | SCLK=GPIO25、MOSI=GPIO26、MISO=GPIO34、CS=GPIO33、IRQ=GPIO35（可选） |
+| 按键 | BOOT=GPIO0（短按关通知/长按 2.5s 配网）、EN=复位（硬件） |
+| 串口 USB | GPIO1(TX0)/GPIO3(RX0) 经 CP2102 接 USB，固件日志 115200 |
+| 未使用（可扩展） | GPIO13、GPIO14、GPIO21、GPIO22、GPIO27、GPIO36、GPIO39（I2S 功放/喇叭等） |
+
+> 注意：GPIO16/17 在 ESP32 上虽标为 RX2/TX2，这里当普通 GPIO 做显示 DC/RESET，没有接 UART2；串口日志走 USB（CP2102）。
 
 ## 触摸校准与使用（v0.2.1）
 
@@ -90,6 +124,6 @@
 ## 诊断与实测数据
 
 - `firmware/tft_bringup`：每 4 秒轮换 4 种配置（红 ILI9488 inv0 / 绿 ILI9488 inv1 / 蓝 ST7796 inv0 / 黄 ST7796 inv1），BOOT 键手动切换，用于确认面板型号/invert。
-- `firmware/deskcast_device`：ILI9488 invert=0，SPI 27MHz；WiFi + WebSocket `ws://<主机IP>:8098/ws/device`，16×16 瓦片 RGB565 直写；v0.2.1 起 XPT2046 走 HSPI（D25/D26/D34/D33），支持 4 点校准与点击关通知。
+- `firmware/deskcast_device`：ILI9488 invert=0，SPI 27MHz；WiFi + WebSocket `ws://<主机IP>:8098/ws/device`，16×16 瓦片 RGB565 直写；v0.2.1 起 XPT2046 走独立 HSPI（D25/D26/D34/D33），4 点校准参数存 NVS，支持点击关通知；v0.2.2 接线不变。
 - 实测：480×320 全屏填充 ≈140ms @27MHz（≈7fps，与 ILI9488 18-bit 色理论值一致）。
 - 读 ID 不可靠（`0xD3` → `FF FF FF FF`，`0x04` → `2A 40 33 00`），以实际显示配置为准。

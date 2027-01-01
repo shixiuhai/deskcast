@@ -4,57 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DeskCast 控制台</title>
-<style>
-  :root{
-    --bg:#0b1020; --panel:#121a2c; --panel2:#0f1626; --border:#22314f;
-    --text:#e6edf7; --muted:#8aa0bf; --accent:#4cc2ff; --ok:#3ddc97; --warn:#ffb454; --err:#ff6b6b;
-  }
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif}
-  header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--border);background:#0d1424;position:sticky;top:0;z-index:5}
-  .brand{font-size:18px;font-weight:700;letter-spacing:.5px}
-  .brand span{font-size:12px;font-weight:400;color:var(--muted);margin-left:6px}
-  .statusbar{display:flex;flex-wrap:wrap;gap:6px}
-  .pill{padding:2px 9px;border:1px solid var(--border);border-radius:999px;font-size:12px;color:var(--muted);background:#0d1526}
-  .pill.ok{color:var(--ok);border-color:#1f5a43}
-  .pill.warn{color:var(--warn);border-color:#5c4520}
-  .pill.err{color:var(--err);border-color:#5c2727}
-  main{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;padding:14px 18px 24px;max-width:1400px;margin:0 auto}
-  .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
-  .panel.wide{grid-column:1/-1}
-  h2{font-size:15px;margin:0 0 10px}
-  h3{font-size:13px;margin:14px 0 6px;color:var(--muted);font-weight:600}
-  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
-  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0}
-  label{font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center}
-  input,select,textarea,button{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:7px;padding:6px 8px;outline:none}
-  input[type=radio]{padding:0;accent-color:var(--accent)}
-  input[type=number]{width:100%}
-  textarea{width:100%;resize:vertical}
-  button{cursor:pointer;background:#17335a;border-color:#2a558f;color:#dcecff;padding:7px 12px}
-  button:hover{background:#1d4274}
-  button.secondary{background:#182234;border-color:#2c3d5c;color:var(--muted)}
-  .form{display:flex;flex-direction:column;gap:8px}
-  #shot-wrap{position:relative;width:100%;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:#070b15;min-height:60px;user-select:none}
-  #shot{display:block;width:100%;height:auto;cursor:crosshair}
-  #sel{position:absolute;border:2px dashed var(--accent);background:rgba(76,194,255,.16);display:none;pointer-events:none}
-  #shot-hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;padding:10px;text-align:center;background:rgba(7,11,21,.65)}
-  .preview-row{display:grid;grid-template-columns:auto 1fr;gap:12px;margin-top:10px;align-items:start}
-  #preview{width:240px;border:1px solid var(--border);border-radius:8px;display:block;margin-top:4px}
-  .devbox pre{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:11px;color:#a9c3e0;margin:4px 0 0;max-height:190px;overflow:auto;white-space:pre-wrap;word-break:break-all}
-  .muted{color:var(--muted);font-size:12px}
-  #src-state{margin-top:6px;font-size:12px;color:var(--muted)}
-  .list{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto}
-  .list li{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:7px 9px;font-size:13px}
-  .tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:#1c2a44;color:var(--accent);margin-right:4px}
-  .tag.high{background:#4a211c;color:#ff9c8c}
-  .logs{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;height:190px;overflow:auto;font-size:12px;color:#a9c3e0;margin:0;white-space:pre-wrap}
-  @media (max-width:900px){ main{grid-template-columns:1fr} .preview-row{grid-template-columns:1fr} }
-</style>
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head>
 <body>
 <header>
   <div class="brand">DeskCast <span>桌面投屏 · 控制台</span></div>
+  <nav class="nav">
+    <a href="/" class="active">控制台</a>
+    <a href="/api-docs">API 文档</a>
+  </nav>
   <div class="statusbar">
     <span id="pill-device" class="pill">设备：-</span>
     <span id="pill-ip" class="pill">IP：-</span>
@@ -62,9 +21,23 @@
     <span id="pill-heap" class="pill">Heap：-</span>
     <span id="pill-fps" class="pill">-</span>
   </div>
+  <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换亮色/暗色主题">主题</button>
 </header>
 
 <main>
+  <section class="panel wide" id="device-connect">
+    <div class="h2-row">
+      <h2>设备连接</h2>
+      <a class="doc-link" href="/api-docs#device-connect">设备连接 API →</a>
+    </div>
+    <div class="row">
+      <label>ESP32 地址 <input id="dev-addr" placeholder="例如 192.168.1.50" style="width:180px"></label>
+      <button id="btn-connect-device">连接 / 应用</button>
+      <span id="dev-connect-msg" class="muted"></span>
+    </div>
+    <div class="muted">ESP32 先连上同一个 WiFi（触摸/长按 BOOT 配网，或 secrets.h 默认值）。填它的局域网 IP 后点「连接 / 应用」：主机会把本机地址推给设备，设备自动连上来，随后就能投屏和收通知。设备已自动连上时这里会显示它的 IP，可用于 OTA 和重新配置。</div>
+  </section>
+
   <section class="panel">
     <h2>窗口 / 区域投屏</h2>
     <div class="row">
@@ -110,7 +83,10 @@
   </section>
 
   <section class="panel">
-    <h2>通知</h2>
+    <div class="h2-row">
+      <h2>通知</h2>
+      <a class="doc-link" href="/api-docs#notify">通知推送 API →</a>
+    </div>
     <div class="form">
       <input id="n-app" placeholder="应用名（可选）" value="DeskCast">
       <input id="n-title" placeholder="标题（必填）">
@@ -158,6 +134,7 @@ let userPickedMode = false;
 let drag = { active: false, x0: 0, y0: 0, rect: null };
 let selPx = { x: 0, y: 0, w: 0, h: 0 };
 let previewObjUrl = null;
+let addrDirty = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -184,6 +161,9 @@ async function refreshStatus() {
       pill('pill-rssi', 'RSSI ' + (d.rssi != null ? d.rssi : '-'));
       pill('pill-heap', 'Heap ' + (d.heap != null ? Math.round(d.heap / 1024) + 'K' : '-'));
       pill('pill-fps', `${d.fps || 0} 帧/s · ${d.tiles_s || 0} 块/s · ${Math.round((d.bytes_s || 0) / 1024)} KB/s`);
+      if (!addrDirty && !$('dev-addr').value && d.ip) $('dev-addr').value = d.ip;
+      const cm = $('dev-connect-msg');
+      if (cm.textContent.startsWith('已通知设备连接')) cm.textContent = '设备已上线：' + (d.ip || '-');
       $('devjson').textContent = JSON.stringify({ device: d, source: s.source }, null, 2);
     } else {
       pill('pill-device', '设备 离线', 'warn');
@@ -472,7 +452,38 @@ $('btn-touch-cal').addEventListener('click', async () => {
   }
 });
 
+/* ------------------------------ device connect ----------------------------- */
+async function loadSettings() {
+  try {
+    const r = await api('/api/settings');
+    if (!$('dev-addr').value && r.device_address) $('dev-addr').value = r.device_address;
+  } catch (e) {}
+}
+
+$('dev-addr').addEventListener('input', () => { addrDirty = true; });
+$('btn-connect-device').addEventListener('click', async () => {
+  const address = $('dev-addr').value.trim();
+  if (!address) { alert('请填写 ESP32 地址（例如 192.168.1.50）'); return; }
+  const msg = $('dev-connect-msg');
+  msg.textContent = '正在连接设备…';
+  try {
+    const r = await api('/api/device/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address }),
+    });
+    addrDirty = false;
+    $('dev-addr').value = r.address || address;
+    msg.textContent = `已通知设备连接 ${r.host}:${r.port}，等待设备上线…`;
+    setTimeout(refreshStatus, 1500);
+    setTimeout(refreshStatus, 4000);
+  } catch (e) {
+    msg.textContent = '连接失败：' + e.message;
+  }
+});
+
 /* ---------------------------------- boot ----------------------------------- */
+loadSettings();
 loadMonitors();
 loadWindows();
 refreshStatus();

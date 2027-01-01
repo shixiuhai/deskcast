@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.2 (2027-01-01)
+
+### 新增
+- **设备地址配置（控制台一键回连）**
+  - 固件：设备 HTTP 新增 `GET /config` 与 `POST /config`（校验主机地址 → 写 NVS → 断开旧 WebSocket 并立即重连），版本 `v0.2.2`
+  - 主机端：`POST /api/device/connect`（`{"address":"192.168.1.50"}`）自动探测本机到设备的 LAN IP，调设备 `POST /config` 下发本机地址:端口；`GET /api/settings`
+  - 控制台新增「设备连接」面板：填 ESP32 地址 → 点「连接 / 应用」→ 设备 1 秒左右自动上线
+  - 配置文件 `deskcast.json` 在当前执行目录首次启动时生成，保存 `device_address` 与 `fps`，Web 修改后写回，迁移目录可直接带走
+  - OTA 在没有在线设备时可退回使用已配置设备地址
+- **Web 控制台**
+  - 亮色 / 暗色主题切换（顶栏按钮，记忆到 localStorage，默认跟随系统）
+  - 独立 **API 文档页** `/api-docs`：通知推送、投屏源、设备连接、状态日志、OTA、WebSocket 协议、设备 HTTP 接口，以及 curl / Python / JS / 命令行示例，代码块一键复制
+  - 控制台顶栏导航与通知面板提供 API 文档入口；样式抽到 `style.css`、主题逻辑 `theme.js`
+- **发布产物**
+  - GitHub Release 提供 Windows 与 Linux 单文件可执行程序及干净固件 `deskcast-v0.2.2-firmware-clean.bin`
+
+### 测试
+- `pytest` 12 项通过（新增 `/api-docs`、静态资源、设备地址校验与配置持久化）
+- 实测：控制台配置设备地址 → 设备 HTTP `/config` 保存并重连（约 1s）、`deskcast.json` 写入地址
+
 ## v0.2.1 (2027-01-01)
 
 ### 新增

@@ -10,15 +10,20 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from PIL import Image
 
 from deskcast_host import __version__
+from deskcast_host.settings import default_settings_path, load_settings, save_settings
 from deskcast_host.sources import PatternSource, RegionSource, WindowSource
 from deskcast_host.tiles import ALL_TILES, MAX_TILES_PER_MSG, TILE, build_msg, rect_tiles, tile_diff, to565
 
@@ -62,8 +67,15 @@ class DeviceSession:
 
 
 class Agent:
-    def __init__(self, fps: int = 10) -> None:
+    def __init__(self, fps: int | None = None, port: int = 8098, settings_path: Path | str | None = None) -> None:
+        self.listen_port = int(port)
+        self.settings_path = Path(settings_path) if settings_path is not None else None
+        self._settings = load_settings(self.settings_path)
+        if fps is None:
+            fps = int(self._settings.get("fps") or 10)
         self.fps = max(1, min(30, int(fps)))
+        self._settings["fps"] = self.fps
+        self.device_address = str(self._settings.get("device_address") or "")
         self.log = RingLog()
         self.source_mode = "pattern"
         self.region = {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320}
@@ -105,7 +117,11 @@ class Agent:
             await asyncio.sleep(max(0.0, 1.0 / self.fps - (time.time() - t0)))
 
     def set_fps(self, fps: int) -> None:
-        self.fps = max(1, min(30, int(fps)))
+        new_fps = max(1, min(30, int(fps)))
+        if new_fps != self.fps:
+            self.fps = new_fps
+            self._settings["fps"] = new_fps
+            save_settings(self._settings, self.settings_path)
 
     def set_source(self, mode: str, **kw) -> dict:
         """Switch projection source (`pattern`, `region` or `window`)."""
@@ -264,7 +280,8 @@ class Agent:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            self.log.add(f"发送中断 {dev.peer}：{e}", "error")
+            reason = str(e) or type(e).__name__
+            self.log.add(f"发送中断 {dev.peer}：{reason}", "error")
 
     # -------------------------------------------------------------- notifications
     async def send_notify(self, title: str, body: str = "", app: str = "DeskCast",
@@ -306,15 +323,126 @@ class Agent:
         self.log.add(f"指令 {name} -> {delivered} 台设备")
         return delivered
 
+    # --------------------------------------------------------- device address
+    @property
+    def config_path(self) -> Path:
+        return self.settings_path or default_settings_path()
+
+    @property
+    def settings(self) -> dict:
+        return {
+            "device_address": self.device_address,
+            "listen_port": self.listen_port,
+            "config_path": str(self.config_path),
+        }
+
+    def _persist_settings(self) -> None:
+        self._settings["device_address"] = self.device_address
+        save_settings(self._settings, self.settings_path)
+
+    @staticmethod
+    def _normalize_device_address(address: str) -> tuple[str, str, int]:
+        """Validate user input like `192.168.1.50` or `host:8080` -> base URL, host, port."""
+        raw = str(address or "").strip()
+        if not raw:
+            raise ValueError("address required")
+        if "://" not in raw:
+            raw = "http://" + raw
+        parts = urllib.parse.urlsplit(raw)
+        if parts.scheme != "http":
+            raise ValueError("仅支持 http 地址（ESP32 设备地址）")
+        host = parts.hostname or ""
+        if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise ValueError("地址格式不对，示例：192.168.1.50")
+        if parts.username or parts.password:
+            raise ValueError("地址不要包含用户名/密码")
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise ValueError("只填主机名或 IP（可选 :端口），不要带路径")
+        port = parts.port or 80
+        if not 1 <= port <= 65535:
+            raise ValueError("端口超出范围")
+        netloc = host if port == 80 else f"{host}:{port}"
+        return f"http://{netloc}", host, port
+
+    @staticmethod
+    def _local_ip_for(host: str, port: int) -> str:
+        """Pick the local interface IP used to reach `host`."""
+        try:
+            ip = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+        except OSError:
+            ip = host
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(2)
+            sock.connect((ip, port))
+            return sock.getsockname()[0]
+        finally:
+            sock.close()
+
+    @staticmethod
+    def _post_device_config(base_url: str, host: str, port: int) -> dict:
+        """Tell an ESP32 device which host address to connect back to (`POST /config`)."""
+        payload = json.dumps({"host": host, "port": port}).encode("utf-8")
+        req = urllib.request.Request(
+            base_url + "/config",
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                try:
+                    device = json.loads(raw)
+                except ValueError:
+                    device = None
+                return {"ok": resp.status == 200, "status": resp.status, "response": raw[:200], "device": device}
+        except urllib.error.HTTPError as e:
+            return {
+                "ok": False,
+                "status": e.code,
+                "response": e.read().decode("utf-8", "replace")[:200],
+                "device": None,
+            }
+        except Exception as e:
+            return {"ok": False, "status": 0, "response": str(e)[:200], "device": None}
+
+    async def configure_device(self, address: str) -> dict:
+        """Push this host's address to the device at `address` and persist it."""
+        base_url, host, port = self._normalize_device_address(address)
+        local_ip = await asyncio.to_thread(self._local_ip_for, host, port)
+        if local_ip.startswith("127."):
+            raise RuntimeError("本机没有到该设备地址的局域网路由，请确认在同一网段")
+        self.log.add(f"配置设备 {host}:{port} -> 回连 {local_ip}:{self.listen_port}")
+        result = await asyncio.to_thread(self._post_device_config, base_url, local_ip, self.listen_port)
+        if not result.get("ok"):
+            msg = result.get("response") or "设备没有响应"
+            self.log.add(f"设备配置失败 {host}:{port}：{msg}", "error")
+            raise RuntimeError(f"无法配置 ESP32 {host}:{port}：{msg}")
+        normalized = base_url.removeprefix("http://")
+        self.device_address = normalized
+        self._persist_settings()
+        self.log.add(f"设备已接受配置 {normalized}，等待回连 {local_ip}:{self.listen_port}")
+        return {
+            "ok": True,
+            "address": normalized,
+            "host": local_ip,
+            "port": self.listen_port,
+            "device": result.get("device"),
+        }
+
     # --------------------------------------------------------------------- OTA
     async def flash_firmware(self, data: bytes) -> dict:
         """Upload a firmware image to the first connected device's /ota endpoint."""
         if not data:
             raise ValueError("empty firmware")
-        if not self.devices:
-            raise RuntimeError("没有在线设备")
-        dev = next(iter(self.devices.values()))
-        ip = dev.hello.get("ip") or dev.peer.split(":")[0]
+        if self.devices:
+            dev = next(iter(self.devices.values()))
+            ip = dev.hello.get("ip") or dev.peer.split(":")[0]
+        elif self.device_address:
+            ip = urllib.parse.urlsplit("http://" + self.device_address).hostname or ""
+        else:
+            raise RuntimeError("没有在线设备，也还没有配置 ESP32 地址")
         if not ip:
             raise RuntimeError("设备 IP 未知")
         self.log.add(f"开始 OTA：{len(data)} 字节 -> {ip}")
@@ -380,6 +508,7 @@ class Agent:
             },
             "devices": devs,
             "notifications": self.notifications[-30:],
+            "settings": self.settings,
         }
 
     def preview_jpeg(self, quality: int = 75) -> bytes | None:

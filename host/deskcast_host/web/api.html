@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API 文档 · DeskCast</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">DeskCast <span>API 文档</span></div>
+  <nav class="nav">
+    <a href="/">控制台</a>
+    <a href="/api-docs" class="active">API 文档</a>
+  </nav>
+  <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换亮色/暗色主题" style="margin-left:auto">主题</button>
+</header>
+
+<div class="docs-layout">
+  <aside class="docs-nav">
+    <h3>目录</h3>
+    <a href="#overview">概览</a>
+    <a href="#notify">通知推送</a>
+    <a href="#source">投屏源</a>
+    <a href="#device-connect">设备连接</a>
+    <a href="#device">设备控制</a>
+    <a href="#status">状态与日志</a>
+    <a href="#ota">OTA 固件</a>
+    <a href="#ws-protocol">WebSocket 协议</a>
+    <a href="#device-http">设备 HTTP 接口</a>
+    <a href="#examples">调用示例</a>
+  </aside>
+
+  <div class="docs-body">
+    <section id="overview">
+      <h1>DeskCast HTTP / WebSocket API</h1>
+      <p>主机端默认监听 <code class="inline">0.0.0.0:8098</code>。下文的 <code class="inline">&lt;host&gt;</code> 指运行主机端的电脑地址，本机调试可用 <code class="inline">http://127.0.0.1:8098</code>。所有 JSON 请求/响应均为 UTF-8。</p>
+      <p>页面内其他入口：<a href="/">Web 控制台</a> · <a href="/docs">FastAPI Swagger（自动生成）</a> · <a href="/openapi.json">OpenAPI JSON</a>。</p>
+      <table class="api">
+        <tr><th>方法</th><th>路径</th><th>用途</th></tr>
+        <tr><td>POST</td><td><code class="inline">/api/notify</code></td><td><a href="#notify">推送通知到设备</a></td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/notifications</code></td><td>最近 50 条通知历史</td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/source</code></td><td><a href="#source">切换投屏源</a></td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/monitors</code> · <code class="inline">/api/windows</code></td><td>枚举显示器 / 窗口</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/screenshot</code> · <code class="inline">/api/preview</code></td><td>显示器截图 / 480×320 输出预览</td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/device/connect</code></td><td><a href="#device-connect">配置 ESP32 回连地址</a></td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/device/calibrate</code></td><td>让设备进入 4 点触摸校准</td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/ota</code></td><td>上传固件并转发到设备 /ota</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/status</code> · <code class="inline">/api/logs</code> · <code class="inline">/api/settings</code></td><td>状态 / 日志 / 设置</td></tr>
+      </table>
+    </section>
+
+    <section id="notify">
+      <h2>通知推送</h2>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/notify</span></div>
+      <p>把一条通知推给所有在线 ESP32。设备在屏幕顶部显示 96px 中文浮层，超时、按 BOOT 或触摸屏幕关闭。</p>
+      <table class="api">
+        <tr><th>字段</th><th>类型</th><th>说明</th></tr>
+        <tr><td><code class="inline">title</code></td><td>string</td><td><b>必填</b>，标题非空</td></tr>
+        <tr><td><code class="inline">body</code></td><td>string</td><td>正文，可省略</td></tr>
+        <tr><td><code class="inline">app</code></td><td>string</td><td>来源应用名，默认 <code class="inline">DeskCast</code></td></tr>
+        <tr><td><code class="inline">priority</code></td><td>string</td><td><code class="inline">normal</code>（默认）或 <code class="inline">high</code></td></tr>
+        <tr><td><code class="inline">sound</code></td><td>string</td><td><code class="inline">ding</code> / <code class="inline">alert</code> / <code class="inline">none</code>（提示音预留）</td></tr>
+        <tr><td><code class="inline">ttl</code></td><td>int</td><td>显示时长（毫秒），默认 8000</td></tr>
+      </table>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"app":"构建系统","title":"构建完成","body":"耗时 42s，全部通过","priority":"high","ttl":8000}'</pre>
+      </div>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code"># 普通优先级
+curl -X POST http://127.0.0.1:8098/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"测试通知","body":"中文正文"}'</pre>
+      </div>
+      <h3>响应</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">{
+  "ok": true,
+  "id": "4d70aeb2",
+  "delivered": 1,
+  "notification": {"id": "4d70aeb2", "app": "构建系统", "title": "构建完成", "body": "耗时 42s，全部通过", "priority": "high", "sound": "ding", "ttl": 8000, "ts": 1767260000.0}
+}</pre>
+      </div>
+      <p><code class="inline">delivered</code> 是实际收到通知的在线设备数；没有设备在线时为 0，接口仍返回成功并记录历史。<code class="inline">title</code> 为空返回 HTTP 400。</p>
+      <p>也可以在本机命令行使用：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">python -m deskcast_host notify "构建完成" "耗时 42s" --priority high --ttl 8000</pre>
+      </div>
+    </section>
+
+    <section id="source">
+      <h2>投屏源</h2>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/source</span></div>
+      <p>切换主机端采集的画面来源，设备端自动接收瓦片增量。</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">// 内置测试画面（时钟 + 终端 + 色条）
+{"mode": "pattern", "fps": 10}
+
+// 抓显示器的一块区域（mss）
+{"mode": "region", "monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320, "fps": 10}
+
+// 按窗口位置跟随抓取
+{"mode": "window", "window_id": "123456", "title": "窗口标题", "fps": 10}</pre>
+      </div>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/source \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"pattern","fps":10}'</pre>
+      </div>
+      <p>相关接口：</p>
+      <table class="api">
+        <tr><th>方法</th><th>路径</th><th>说明</th></tr>
+        <tr><td>GET</td><td><code class="inline">/api/monitors</code></td><td>返回 <code class="inline">{"monitors":[{"index":1,"name":"...","left":0,"top":0,"width":1920,"height":1080}],"error":null}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/windows</code></td><td>返回可见窗口列表（X11 用 xdotool，Windows 用 pywin32）</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/screenshot?monitor=1&amp;max_width=960</code></td><td>显示器截图（PNG）；响应头带原始/缩放尺寸</td></tr>
+        <tr><td>GET</td><td><code class="inline">/api/preview</code></td><td>当前 480×320 输出预览（JPEG），尚无帧时 404</td></tr>
+      </table>
+    </section>
+
+    <section id="device-connect">
+      <h2>设备连接</h2>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/device/connect</span></div>
+      <p>ESP32 先连上同一 WiFi 后，把它的局域网 IP 填到控制台「设备连接」，或者直接调用此接口。主机通过设备 HTTP <code class="inline">POST /config</code> 把本机地址推给 ESP32，设备保存到 NVS 并立即重连 WebSocket；完成后投屏和通知即可用。</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/device/connect \
+  -H 'Content-Type: application/json' \
+  -d '{"address":"192.168.1.50"}'</pre>
+      </div>
+      <h3>响应</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">{
+  "ok": true,
+  "address": "192.168.1.50",
+  "host": "192.168.1.20",
+  "port": 8098,
+  "device": {"ok": true, "device": "DeskCast", "fw": "v0.2.2", "host": "192.168.1.20", "port": 8098}
+}</pre>
+      </div>
+      <p>地址可以只写 IP（<code class="inline">192.168.1.50</code>）或 <code class="inline">主机:端口</code>（设备 HTTP 端口，默认 80）。连接失败（设备不在线/不在同一网段/超时）返回 HTTP 502；地址格式错误返回 400。成功后会保存到用户配置目录，下次启动控制台自动填入。</p>
+      <table class="api">
+        <tr><th>方法</th><th>路径</th><th>说明</th></tr>
+        <tr><td>GET</td><td><code class="inline">/api/settings</code></td><td><code class="inline">{"device_address":"192.168.1.50","listen_port":8098}</code></td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/device/calibrate</code></td><td>下发 <code class="inline">touch_cal</code> 指令，让设备进入 4 点触摸校准；返回 <code class="inline">{"ok":true,"delivered":1}</code></td></tr>
+      </table>
+    </section>
+
+    <section id="device">
+      <h2>设备状态与控制</h2>
+      <div class="endpoint"><span class="method">GET</span><span>/api/status</span></div>
+      <p>返回版本、投屏源、在线设备、最近通知与设置。</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">{
+  "version": "0.2.2",
+  "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
+             "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
+  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.2.2",
+               "rssi": -35, "heap": 234896, "fps": 10, "tiles_s": 12, "bytes_s": 6144, "online_s": 42.1}],
+  "notifications": [],
+  "settings": {"device_address": "192.168.1.50", "listen_port": 8098}
+}</pre>
+      </div>
+      <div class="endpoint"><span class="method">GET</span><span>/api/logs</span></div>
+      <p>内存日志（最近 200 条）：<code class="inline">{"logs":[{"ts":"12:00:00","level":"info","msg":"..."}]}</code>。</p>
+      <div class="endpoint"><span class="method">GET</span><span>/api/notifications</span></div>
+      <p>通知历史（最近 50 条）：<code class="inline">{"notifications":[...]}</code>。</p>
+    </section>
+
+    <section id="ota">
+      <h2>OTA 固件</h2>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/ota</span></div>
+      <p>请求体是原始固件二进制（<code class="inline">Content-Type: application/octet-stream</code>），上限 3 MB。主机把固件以 multipart 转发到设备 <code class="inline">POST http://&lt;device-ip&gt;/ota</code>（优先在线设备 IP，否则用已配置的 ESP32 地址），设备写入备用 OTA 分区后自动重启。</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/ota \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @firmware.bin</pre>
+      </div>
+      <p>响应示例：<code class="inline">{"ok":true,"status":200,"response":"{\"ok\":true}","bytes":1358352}</code>。空请求体返回 400；超过 3 MB 返回 413；无在线设备且未配置设备地址时返回 400。</p>
+    </section>
+
+    <section id="ws-protocol">
+      <h2>WebSocket 协议（设备 ↔ 主机）</h2>
+      <div class="endpoint"><span class="method ws">WS</span><span>/ws/device</span></div>
+      <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片。设备 → 主机：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">{"type":"hello","proto":1,"fw":"v0.2.2","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
+{"type":"status","heap":238000,"rssi":-25,"rx_tiles":53000,"seq":755}
+{"type":"notify_ack","id":"4d70aeb2","action":"shown"}
+{"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
+{"type":"notify_ack","id":"4d70aeb2","action":"dismissed"}
+{"type":"refresh_rect","x":0,"y":0,"w":480,"h":96}</pre>
+      </div>
+      <p>主机 → 设备：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">{"type":"hello_ack","proto":1,"tile":16,"fps":10}
+{"type":"notify","id":"4d70aeb2","app":"DeskCast","title":"测试通知","body":"正文","priority":"high","sound":"ding","ttl":4000}
+{"type":"cmd","name":"touch_cal"}</pre>
+      </div>
+      <h3>二进制瓦片帧（小端）</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">u8  type=0x01 | u8 fmt=0(RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved=0
+count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col</pre>
+      </div>
+      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 8 块。新连接先发 600 块 keyframe（309,000 字节），之后只发变化块。</p>
+    </section>
+
+    <section id="device-http">
+      <h2>设备 HTTP 接口</h2>
+      <p>ESP32 连上 WiFi 后在局域网监听 80 端口：</p>
+      <table class="api">
+        <tr><th>方法</th><th>路径</th><th>说明</th></tr>
+        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","fw":"v0.2.2"}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/config</code></td><td>当前主机地址/端口/名字/设备 IP</td></tr>
+        <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098}</code>，保存 NVS 并立即重连 WebSocket</td></tr>
+        <tr><td>POST</td><td><code class="inline">/ota</code></td><td>multipart 固件上传（字段 <code class="inline">firmware</code>），成功后重启</td></tr>
+      </table>
+      <p>配网模式（长按 BOOT 2.5s 开启 SoftAP <code class="inline">DeskCast-XXXX</code>，地址 <code class="inline">192.168.4.1</code>）：<code class="inline">GET /</code>、<code class="inline">GET /scan</code>、<code class="inline">GET /config</code>、<code class="inline">GET /status</code>、<code class="inline">POST /save</code>（表单字段 <code class="inline">ssid/pass/host/port/name</code>）。</p>
+    </section>
+
+    <section id="examples">
+      <h2>调用示例</h2>
+      <h3>Python（标准库）</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">import json
+import urllib.request
+
+payload = json.dumps({"title": "构建完成", "body": "耗时 42s", "priority": "high"}, ensure_ascii=False).encode("utf-8")
+req = urllib.request.Request(
+    "http://127.0.0.1:8098/api/notify",
+    data=payload,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    print(resp.read().decode("utf-8"))</pre>
+      </div>
+      <h3>JavaScript（浏览器 / Node 18+）</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">await fetch("http://127.0.0.1:8098/api/notify", {
+  method: "POST",
+  headers: {"Content-Type": "application/json"},
+  body: JSON.stringify({title: "部署完成", body: "生产环境已更新", priority: "normal"}),
+});</pre>
+      </div>
+      <h3>命令行脚本（Linux / Windows）</h3>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code"># 每次构建完提醒一下
+python -m deskcast_host notify "构建完成" "耗时 42s" --priority high
+
+# 没有装 Python 时直接 curl
+curl -X POST http://127.0.0.1:8098/api/notify -H 'Content-Type: application/json' -d '{"title":"任务完成"}'</pre>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+document.querySelectorAll('.copy-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const code = btn.parentElement.querySelector('pre.code').textContent;
+    try {
+      await navigator.clipboard.writeText(code);
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = old; }, 1400);
+    } catch (e) {
+      btn.textContent = '复制失败';
+      setTimeout(() => { btn.textContent = '复制'; }, 1400);
+    }
+  });
+});
+</script>
+</body>
+</html>

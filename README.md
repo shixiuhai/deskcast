@@ -5,10 +5,21 @@ ESP32 + 3.5" 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通知*
 
 > DeskCast 专注「窗口/区域投影 + 通知」：不做系统资源看板，不做语音，不做视频播放。
 
+## 下载即用
+
+到 [GitHub Releases](https://github.com/shixiuhai/deskcast/releases) 下载对应平台的单文件：
+
+- Windows：`deskcast-host-windows-x64.exe`
+- Linux：`deskcast-host-linux-x64`（`chmod +x` 后运行）
+- 固件：`deskcast-vX.Y.Z-firmware-clean.bin`（不含任何 WiFi 凭据，可用 Web 控制台 OTA 或 `pio run -t upload` 烧录）
+
+双击/运行后会启动托盘和内置 Web 控制台（默认 `http://<本机IP>:8098/`，托盘菜单可打开），当前执行目录会生成 `deskcast.json` 配置文件。ESP32 连上同一 WiFi 后，在控制台「设备连接」里填它的 IP（例如 `192.168.1.50`）点「连接 / 应用」，主机把本机地址推给 ESP32，设备会自动连上来，接着就能投屏和收通知；地址和 fps 保存在 `deskcast.json`，迁移时带上这个文件即可。
+
 ## 当前已实现（2027-01-01）
 
 - **瓦片投影**：主机抓屏 → 16×16 RGB565 差分 → WebSocket 二进制帧 → ESP32 `pushImage` 直写（无整帧缓冲）；静止零流量，keyframe 600 块。
-- **Web 控制台** `:8098`：设备状态（IP/RSSI/heap/帧率/带宽）、当前输出预览、显示器截图拖拽框选区域、源切换（测试画面 / 屏幕区域 / 窗口）、通知测试与历史、实时日志、OTA 上传、触摸校准。
+- **Web 控制台** `:8098`：设备连接（填 ESP32 地址一键配置回连）、设备状态（IP/RSSI/heap/帧率/带宽）、当前输出预览、显示器截图拖拽框选区域、源切换（测试画面 / 屏幕区域 / 窗口）、通知测试与历史、实时日志、OTA 上传、触摸校准；支持**亮色 / 暗色主题**切换；内置独立 **API 文档页** `/api-docs`（通知推送、投屏源、设备连接、OTA、WebSocket 协议与调用示例）。
+- **设备地址配置**：`POST /api/device/connect` 把主机地址经设备 HTTP `POST /config` 推给 ESP32，设备保存 NVS 并立即重连；无需再登录配网页面。配置文件 `deskcast.json` 生成在当前执行目录，记录设备地址与 fps。
 - **通知**：`POST /api/notify` 与 CLI `notify` 子命令；设备端顶部 96px 中文浮层（LovyanGFX `efontCN_16`），超时、BOOT 键或点按屏幕关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
 - **触摸**（v0.2.1）：XPT2046 接独立 HSPI（D25/D26/D34/D33），4 点校准参数存 NVS；Web 控制台「触摸校准」或串口 `cal` 触发，点击屏幕关闭通知。
 - **测试画面源**：时钟 + 伪终端 + 色条 + 移动块，用于不发抓屏也能验证链路。
@@ -17,13 +28,13 @@ ESP32 + 3.5" 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通知*
 - **抓屏源**：测试画面；显示器区域抓屏（`mss`，X11/Windows）；窗口列表 + 跟随抓屏（Linux X11 `xdotool`、Windows `pywin32`；Xvfb 实测）；Wayland portal 待实现。
 - **OTA**：Web 控制台选 `.bin` 上传 → 设备 `/ota`（Update 库写备用 app 分区）→ 自动重启；已用测试镜像实测通过。
 - **桌面集成**：Linux D-Bus 桌面通知监听（`--notify-listen`）；托盘模式（pystray，`--no-tray` 可关）；PyInstaller 单文件（`scripts/build_linux.sh` 已构建验证，Windows 用 `build_windows.ps1` / CI）。
-- **测试/CI**：`pytest` 11 项通过；GitHub Actions 构建固件 + 测试 + Linux/Windows 单文件。
+- **测试/CI**：`pytest` 12 项通过；GitHub Actions 构建固件 + 测试 + Linux/Windows 单文件。
 
 ## 文档
 
 - [需求设计](docs/requirements.md) — 功能/非功能需求、协议草案、验收标准、里程碑
 - [实现说明](docs/implementation.md) — 设计思路、架构图、**需求→代码对照**、协议与 API、运行方法、技术债、路线图
-- [3.5" TFT ↔ ESP32 接线](docs/wiring.md) — 实测点亮的接线表 + ESP32 针脚位置图
+- [3.5" TFT ↔ ESP32 接线](docs/wiring.md) — 显示 9 针 + 触摸 5 针完整接线表、ESP32 针脚位置图、引脚占用总览、触摸校准与排查
 - [开发与发布指南](docs/development.md) — 环境搭建、代码地图、改代码/加功能、编译烧录、打包发布、故障排查、交接清单
 
 ## 快速开始
@@ -64,7 +75,9 @@ curl -X POST http://127.0.0.1:8098/api/notify \
 ```
 
 - 设备连上后：屏幕显示实时画面；通知从顶部弹出浮层，4–30s 自动消失，按 BOOT 键或点屏幕关闭。
+- 新设备/新电脑：在控制台「设备连接」填 ESP32 的 IP 点「连接 / 应用」，设备自动回连；地址保存在当前目录 `deskcast.json`。
 - 触摸不准时：Web 控制台点「触摸校准」（或串口发 `cal`），按屏幕提示依次点四个角点，点完自动保存。
+- 想直接调用接口：打开控制台右上角「API 文档」，或用 `curl`/Python 调 `/api/notify`（页面里有复制即用的示例）。
 
 ## 目录
 
@@ -90,6 +103,8 @@ deskcast/
 - [x] Linux 单文件托盘可执行（PyInstaller 已构建验证；Windows 由 CI/脚本打包）
 - [x] Linux D-Bus 通知监听（`--notify-listen`）
 - [x] XPT2046 触摸：4 点校准存 NVS、点按关闭通知（Web/串口触发）
+- [x] Web 控制台亮/暗主题、API 文档页 `/api-docs`、设备地址配置与 `deskcast.json` 配置文件
+- [x] Windows / Linux 单文件可执行发布到 GitHub Releases
 - [ ] Windows 实机联调、WGC 抗遮挡、Wayland portal、Windows MSIX 通知
 - [ ] 提示音（确认喇叭模块）、token、UDP 发现、24h 稳定性测试
 

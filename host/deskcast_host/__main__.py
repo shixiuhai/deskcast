@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw
 from deskcast_host import __version__
 from deskcast_host.agent import Agent
 from deskcast_host.server import create_app
+from deskcast_host.settings import ensure_settings_file
 
 if sys.platform.startswith("linux"):
     # Use the pure-X11 pystray backend; avoids a hard dependency on
@@ -141,18 +142,20 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="deskcast-host", description="DeskCast host agent")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8098)
-    ap.add_argument("--fps", type=int, default=10)
+    ap.add_argument("--fps", type=int, default=None, help="frame rate (default: saved config or 10)")
     ap.add_argument("--notify-listen", action="store_true",
                     help="listen to Linux desktop notifications via dbus-monitor")
     ap.add_argument("--no-tray", action="store_true", help="run without the tray icon")
     ap.add_argument("--version", action="version", version=f"deskcast-host {__version__}")
     args = ap.parse_args(argv)
 
-    agent = Agent(fps=args.fps)
+    settings = ensure_settings_file()
+    agent = Agent(fps=args.fps if args.fps is not None else settings.get("fps", 10), port=args.port)
     agent.enable_dbus_notify = args.notify_listen
     app = create_app(agent)
     url = f"http://{args.host}:{args.port}/"
     print(f"[deskcast] DeskCast {__version__} | Web console: {url} | device WS: /ws/device", flush=True)
+    print(f"[deskcast] config file: {agent.config_path}", flush=True)
 
     if not args.no_tray:
         ok, reason = _tray_available()

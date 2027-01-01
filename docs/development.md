@@ -21,13 +21,14 @@ deskcast/
     ├── requirements.txt          Python 依赖
     ├── deskcast_host/
     │   ├── __init__.py           版本号 __version__
-    │   ├── __main__.py           CLI 入口（起服务 / notify 子命令）
-    │   ├── agent.py              核心：帧生产、设备会话、瓦片发送、通知、日志
-    │   ├── server.py             FastAPI 路由 + WebSocket
+    │   ├── __main__.py           CLI 入口（起服务 / notify 子命令 / 首次生成 deskcast.json）
+    │   ├── agent.py              核心：帧生产、设备会话、瓦片发送、通知、日志、设备地址配置
+    │   ├── server.py             FastAPI 路由 + WebSocket + 页面/静态资源
+    │   ├── settings.py           deskcast.json 读写（当前执行目录）
     │   ├── sources.py            抓屏源（测试画面 / 区域抓屏 / 截屏 / 显示器列表）
     │   ├── pattern.py            内置测试画面
     │   ├── tiles.py              瓦片协议（16×16、RGB565、打包）
-    │   └── web/index.html        Web 控制台（原生 HTML/CSS/JS，无构建步骤）
+    │   └── web/                  index.html 控制台 / api.html API 文档 / style.css / theme.js
     └── tools/test_window.py      480×320 动画测试窗口（验证区域抓屏）
 ```
 
@@ -66,7 +67,7 @@ deskcast/
 | `web/index.html` | Web 控制台：顶部状态 pill、投屏源（显示器截图 + 拖拽框选 + 预览）、通知表单/历史、日志。原生 JS，无打包 | 改完刷新浏览器（强刷）。所有请求走 `/api/*`；不要在页面里写死主机 IP |
 | `__main__.py` | CLI：`python -m deskcast_host [--host --port --fps --notify-listen --no-tray]`；`notify` 子命令；桌面托盘（pystray） | 新增子命令按 `_notify_cli` 模式加；托盘菜单位于 `_run_with_tray()`，Linux 用 `PYSTRAY_BACKEND=xorg`，失败自动回退前台服务 |
 | `tools/test_window.py` | 480×320 动画 Tk 窗口，验证区域/窗口抓屏 | 需要 `DISPLAY`（无桌面用 Xvfb） |
-| `tests/test_deskcast.py` | pytest 单元/API 测试（11 项：瓦片协议、RGB565、通知、D-Bus 解析、HTTP API 等） | 改动协议/API 时同步补测试 |
+| `tests/test_deskcast.py` | pytest 单元/API 测试（12 项：瓦片协议、RGB565、通知、D-Bus 解析、HTTP API、设备地址配置/配置文件等） | 改动协议/API 时同步补测试 |
 
 ---
 
@@ -155,6 +156,8 @@ cd firmware/deskcast_device
 
 串口调试命令（发一行文本）：`status` 打印状态；`portal` 打开配网 SoftAP（等同长按 BOOT 2.5s）；`cal` 进入触摸 4 点校准（等同 Web「触摸校准」）；`reboot` 重启。
 
+设备 HTTP（STA 模式 80 端口）：`GET /` 版本；`GET /config` 当前主机地址/端口；`POST /config` `{"host":"<主机IP>","port":8098}` 保存 NVS 并立即重连 WS（控制台「设备连接」或 `POST /api/device/connect` 会自动调用）；`POST /ota` 固件上传。
+
 ### 3.2 点亮诊断（换屏/不显示时）
 
 ```bash
@@ -226,7 +229,17 @@ curl -s -X POST http://127.0.0.1:8098/api/notify -H 'Content-Type: application/j
   -d '{"app":"DeskCast","title":"测试通知","body":"中文正文","priority":"high","ttl":4000}'
 ```
 
-设备端浮层显示后回 `notify_ack shown`；超时/BOOT 关闭回 `timeout/dismissed` 并发 `refresh_rect (0,0,480,96)`，主机自动补发 180 块瓦片。
+设备端浮层显示后回 `notify_ack shown`；超时/BOOT/触摸关闭回 `timeout/dismissed` 并发 `refresh_rect (0,0,480,96)`，主机自动补发 180 块瓦片。
+
+设备地址配置（v0.2.2）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8098/api/device/connect \
+  -H 'Content-Type: application/json' -d '{"address":"192.168.1.50"}'
+# 返回 {"ok":true,"address":"...","host":"<主机LAN IP>","port":8098,"device":{...}}
+```
+
+控制台「设备连接」面板做同样的事：填 ESP32 的 IP → 点「连接 / 应用」→ 主机调设备 `POST /config` → 设备保存 NVS 并立即重连；成功后地址写入当前执行目录的 `deskcast.json`（连同 fps）。控制台右上角「API 文档」打开 `/api-docs`，支持亮/暗主题切换（偏好存浏览器 localStorage）。
 
 Linux 桌面通知监听：启动时加 `--notify-listen`（依赖 `dbus-monitor` 与会话总线；无会话总线时自动跳过）。
 
@@ -255,7 +268,7 @@ curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octe
 
 ```bash
 cd host
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 11 项单测/API（当前全部通过）
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 12 项单测/API（当前全部通过）
 # 固件编译检查
 pio run -d firmware/deskcast_device && pio run -d firmware/tft_bringup
 ```
@@ -271,12 +284,13 @@ pio run -d firmware/deskcast_device && pio run -d firmware/tft_bringup
 7. 配网：长按 BOOT 2.5s（或串口 `portal`）→ 手机连 `DeskCast-XXXX` → `192.168.4.1` 选 WiFi/填主机 → 保存 → 串口 `[PORTAL] WiFi OK` → `[PORTAL] AP closed` → `WS connected`。
 8. OTA：`POST /api/ota` 上传新版本 .bin → 串口 `[OTA] upload ok, restarting` → 重连后 hello 的 `fw` 为新版本。
 9. 单文件：`scripts/build_linux.sh` → `dist/deskcast-host --no-tray --port 8099` → `/api/status` 可访问。
+10. 页面：打开控制台右上角「API 文档」→ `/api-docs` 正常显示、代码块可复制；点「亮色/暗色」切换主题并刷新后保持；控制台「设备连接」填 ESP32 IP 点「连接 / 应用」→ 设备 1s 左右重连，当前目录生成 `deskcast.json` 并写入 `device_address`。
 
 ---
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.2.1`（tag `v0.2.1`，上一版 `v0.2.0`）。只提交代码、需求/实现/开发/接线文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份（`.gitignore` 已配置）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.2.2`（tag `v0.2.2`，上一版 `v0.2.1`）。只提交代码、需求/实现/开发/接线文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份（`.gitignore` 已配置）。
 
 ### 6.1 提交与发布
 
@@ -291,10 +305,13 @@ git push origin main
 发布 tag / GitHub Release（登录有仓库写权限的 `gh` 账号后）：
 
 ```bash
-git tag v0.2.1 && git push origin v0.2.1
-gh release create v0.2.1 --title "v0.2.1" --notes-file CHANGELOG.md
-# 再上传不含 WiFi 凭据的固件产物：
-gh release upload v0.2.1 firmware/deskcast_device/.pio/build/esp32dev/firmware.bin#deskcast-v0.2.1-firmware-clean.bin
+git tag v0.2.2 && git push origin v0.2.2
+gh release create v0.2.2 --title "v0.2.2" --notes-file CHANGELOG.md
+# 上传 Release 附件（文件名保持清晰）：
+#   deskcast-host-windows-x64.exe     GitHub Actions Windows 产物
+#   deskcast-host-linux-x64           GitHub Actions 或 scripts/build_linux.sh 产物
+#   deskcast-v0.2.2-firmware-clean.bin 不含 secrets.h 的固件构建
+gh release upload v0.2.2 <files...>
 ```
 
 ### 6.2 版本号与发布检查
@@ -308,7 +325,7 @@ gh release upload v0.2.1 firmware/deskcast_device/.pio/build/esp32dev/firmware.b
   4. `pytest` 通过 + 手工回归 §5 全部通过；
   5. `git grep -nE "WIFI_PASS|password|secret"` 不包含真实凭据；
   6. 仓库根有 `LICENSE`（MIT）；README 写明授权协议；
-  7. 提交信息 + tag（如 `v0.2.1`）→ `git push && git push --tags`。
+  7. 提交信息 + tag（如 `v0.2.2`）→ `git push && git push --tags`。
 - 固件产物：`firmware/deskcast_device/.pio/build/esp32dev/firmware.bin` 可附到 GitHub Release；**从源码烧录仍以 `pio run -t upload` 为准**（含 bootloader/分区表）；仅刷 `firmware.bin` 适合分区不变时升级 app。Release 附件命名为 `deskcast-vX.Y.Z-firmware-clean.bin` 提醒是不含凭据的干净构建。
 
 ### 6.3 打包发布（单文件托盘可执行）
@@ -343,6 +360,9 @@ gh release upload v0.2.1 firmware/deskcast_device/.pio/build/esp32dev/firmware.b
 | USB 重烧后仍是旧固件 | OTA 切换了启动分区；先 `esptool.py --port /dev/ttyUSB0 erase_flash` 再 `pio run -t upload` |
 | 设备成功 OTA 后串口/主机显示旧版本 | 等待 3–5s 重连，hello 里 `fw` 应为新版本 |
 | 区域抓屏数字跳得奇怪/很慢 | 检查抓的区域是不是全屏动画；全屏变化需要发 600 块/帧，WiFi 带宽有限，属预期 |
+| 控制台「连接 / 应用」报 502/设备没有响应 | 确认 ESP32 与主机同一网段且 IP 正确（浏览器或 `curl http://<esp32>/` 应返回版本 JSON）；设备 WiFi 未配置时先用串口/配网门户配置 WiFi；设备旧固件（< v0.2.2）没有 `POST /config`，需先 USB 刷 v0.2.2 |
+| `deskcast.json` 没生成/位置不对 | 配置文件写在启动进程的当前工作目录；托盘/双击启动时是程序所在目录或系统默认工作目录，看启动日志 `config file: ...`；用 `cd <目录> && ./deskcast-host` 可固定位置 |
+| API 文档页样式丢失/白屏 | 确认 `/style.css`、`/theme.js`、`/api-docs` 都能访问（新版服务提供）；旧版二进制重启为新版本；浏览器强刷清缓存 |
 
 ---
 
@@ -350,10 +370,10 @@ gh release upload v0.2.1 firmware/deskcast_device/.pio/build/esp32dev/firmware.b
 
 - **硬件**：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI 屏（XPT2046 触摸已接，独立 HSPI）+ 喇叭模块（未接）；接线按 [wiring.md](wiring.md)（显示与触摸均已实测）。
 - **项目位置**：仓库根目录；WiFi/主机配置 `firmware/deskcast_device/include/secrets.h`（0600，不入库）。
-- **运行的服务**：主机端 `python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面环境另起 `Xvfb`（例 `:99`）。
+- **运行的服务**：主机端 `python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面环境另起 `Xvfb`（例 `:99`）。配置在启动目录 `deskcast.json`。
 - **设备**：ESP32 上电自动连 WiFi + WS；设备 IP 由路由器 DHCP 分配（串口日志 `WiFi OK ip=...` 可看）。
 - **重启后恢复**：按 §4.1 起主机端（无桌面则先起 Xvfb）；ESP32 上电自动重连；浏览器打开 `http://<主机IP>:8098/`。
-- **配网方式**：长按 BOOT 2.5s → 手机连 `DeskCast-xxxx` → 打开 `http://192.168.4.1` 配置 WiFi + 主机地址。
+- **配网方式**：长按 BOOT 2.5s → 手机连 `DeskCast-xxxx` → 打开 `http://192.168.4.1` 配置 WiFi + 主机地址；或 WiFi 已连上时直接在控制台「设备连接」填 ESP32 IP 推主机地址（v0.2.2）。
 - **主机端运行**：`cd host && .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098`（桌面默认托盘）。
-- **测试**：`cd host && .venv/bin/python -m pytest -q tests/test_deskcast.py`（11 项）；CI workflow `.github/workflows/ci.yml`。
+- **测试**：`cd host && .venv/bin/python -m pytest -q tests/test_deskcast.py`（12 项）；CI workflow `.github/workflows/ci.yml`。
 - **已做/未做清单**：见 [implementation.md](implementation.md) §4 与 §8；后续项见 §9（喇叭硬件、Windows 实机联调、WGC/Wayland、token、发现、多设备 UI）。
