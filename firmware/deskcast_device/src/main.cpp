@@ -41,7 +41,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.3.1"
+#define FW_VERSION "v0.3.2"
 #endif
 
 static const int PIN_SCK  = 18;

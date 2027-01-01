@@ -12,7 +12,7 @@ deskcast/
 ├── docs/                         需求 / 实现 / 开发指南 / 接线
 ├── firmware/
 │   ├── tft_bringup/              屏幕点亮诊断固件（轮换 4 种面板配置）
-│   └── deskcast_device/          正式固件（v0.3.1：无触摸；BOOT 配网 + 瓦片/JPEG + 通知 + OTA）
+│   └── deskcast_device/          正式固件（v0.3.2：无触摸；BOOT 配网 + 瓦片/JPEG + 通知 + OTA）
 │       ├── platformio.ini        espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv        OTA 双 app 各 1.875MB
 │       ├── include/secrets.h     WiFi/主机默认值（本地生成，不进 git）
@@ -242,12 +242,12 @@ pio run -d firmware/tft_bringup
 
 - `firmware/deskcast_device/src/main.cpp`：`SPI_WRITE_HZ` 默认 `40000000`（40MHz）；若长杜邦线出现花屏/不稳定改为 `27000000`。
 - 瓦片合并：`MAX_RUN_TILES=16`、`stageBuf` 固定行跨度（16 块宽）暂存，flush 时按实际宽度紧凑拷到 `runBuf` 再 `pushImage`；不要在写入过程中改变行跨度。
-- JPEG 视频模式：`agent.py::_encode_jpeg` 质量优先（默认 q45、优先 ≤10KB、质量下限 25、WS 硬上限 14.8KB）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
+- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤10KB、质量下限 25、WS 硬上限 14.8KB）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
 - 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.1`；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.2`；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -257,12 +257,12 @@ cd deskcast
 git status
 git add -A && git commit -m "feat(firmware): ..."
 git push origin main
-git tag v0.3.1 && git push origin v0.3.1
-gh release create v0.3.1 --title "v0.3.1" --notes-file /tmp/notes.md
-gh release upload v0.3.1 \
+git tag v0.3.2 && git push origin v0.3.2
+gh release create v0.3.2 --title "v0.3.2" --notes-file /tmp/notes.md
+gh release upload v0.3.2 \
   /tmp/deskcast-host-windows-x64.exe#deskcast-host-windows-x64.exe \
   /tmp/deskcast-host-linux-x64#deskcast-host-linux-x64 \
-  /tmp/deskcast-v0.3.1-firmware-clean.bin#deskcast-v0.3.1-firmware-clean.bin
+  /tmp/deskcast-v0.3.2-firmware-clean.bin#deskcast-v0.3.2-firmware-clean.bin
 ```
 
 ### 6.2 版本号与发布检查
@@ -280,7 +280,7 @@ gh release upload v0.3.1 \
 | PlatformIO 下载巨大/断流 | 固定 `espressif32@6.13.0`，不要用 9.x |
 | 编译 Flash 超限 | 当前 69.4%，1.875MB app 分区；精简字体/代码或调大分区 |
 | 屏幕背光无画面 | 按 [wiring.md](wiring.md) 核对（RESET→TX2、DC→RX2、SDI→D23、SDO→D19）；用 `tft_bringup` 轮换确认面板配置 |
-| 屏幕花屏/乱码/残影 | 确认是 v0.3.1+ 固件（瓦片行合并已修复 fixed-stride 缓冲）；确认 `SPI_WRITE_HZ=27000000`（40MHz 在长杜邦线上会不稳）；接线短且远离干扰；复位 ESP32 重连；整页 1080p 缩到 480×320 小字看不清属物理限制，请框选 480×320 区域 |
+| 屏幕花屏/乱码/残影 | 确认是 v0.3.2+ 固件（瓦片行合并已修复 fixed-stride 缓冲）；确认 `SPI_WRITE_HZ=27000000`（40MHz 在长杜邦线上会不稳）；接线短且远离干扰；复位 ESP32 重连；整页 1080p 缩到 480×320 小字看不清属物理限制，请框选 480×320 区域 |
 | 设备不连主机 | 确认 ESP32 与主机同网段；`curl http://<esp32>/` 应返回 JSON；串口 `status` 看 IP/WS；`/api/device/connect` 重推主机地址 |
 | 设备偶发首次 WiFi 失败 | 固件会把失败日志打出来并在约 2s 后自动重试（loop 每 10s 重试 STA）；若长期失败检查 2.4G 信号/密码/是否 5G |
 | BOOT 配网热点连上打不开页面 | 手机/电脑连 `DeskCast-XXXX` 后手动访问 `http://192.168.4.1`；关掉移动数据避免走蜂窝；热点是开放的 |
@@ -290,7 +290,7 @@ gh release upload v0.3.1 \
 | Windows 没有可选窗口 | 使用新版 exe（内置 pywin32；CI 校验）；页面会显示具体错误；Windows 上请用普通桌面窗口（最小化/工具/UWP 挂起窗口会被过滤） |
 | 窗口投屏内容不对/被遮挡 | 当前按窗口几何抓屏，遮挡时抓到上层画面；WGC 抗遮挡未做；窗口移动时几何缓存 0.25s |
 | 视频/全屏很卡 | 2.4G 延迟高 + ESP32 lwIP TCP 接收窗口 5760B；播放视频请勾选「视频模式（JPEG）」；尽量让 ESP32 靠近路由器、避开干扰、主机用单网卡 |
-| 设备重启接口超时 | v0.3.1 已改为回包后 400ms 重启；旧固件升级 |
+| 设备重启接口超时 | v0.3.2 已改为回包后 400ms 重启；旧固件升级 |
 | 控制台截图/预览不刷新 | 控制台每 2 秒自动刷新（拖拽框选时暂停截图刷新）；确认浏览器未休眠；窗口预览失败会在下方显示原因 |
 | Web 控制台打不开 | 用主机 LAN IP:8098；防火墙放行；`ss -ltnp | grep 8098`；看 `host/agent.log` |
 | 托盘在服务器上报 "Failed to dock icon" | 无系统托盘管理器，用 `--no-tray` |

@@ -250,12 +250,14 @@ def test_jpeg_encoding_mode(tmp_path):
     cfg_path = tmp_path / "deskcast.json"
     agent = Agent(fps=5, settings_path=cfg_path)
     img = Image.new("RGB", (W, H), (10, 20, 30))
-    data = Agent._encode_jpeg(img, 45)
+    data = Agent._encode_jpeg(img, 55)
     assert data is not None and data[:2] == b"\xff\xd8" and len(data) <= 14800
     st = agent.set_encoding("jpeg", 35)
     assert st["encoding"] == {"mode": "jpeg", "quality": 35}
     saved = load_settings(cfg_path)
     assert saved["encoding"] == "jpeg" and saved["jpeg_quality"] == 35
+    st = agent.set_encoding("auto", 55)
+    assert st["encoding"] == {"mode": "auto", "quality": 55}
     st = agent.set_encoding("tiles")
     assert st["encoding"]["mode"] == "tiles"
     with pytest.raises(ValueError):
@@ -298,6 +300,8 @@ def test_http_api(tmp_path):
         assert r.status_code == 400
         r = client.post("/api/encoding", json={"mode": "jpeg", "quality": 35})
         assert r.status_code == 200 and r.json()["status"]["encoding"]["mode"] == "jpeg"
+        r = client.post("/api/encoding", json={"mode": "auto", "quality": 55})
+        assert r.status_code == 200 and r.json()["status"]["encoding"]["mode"] == "auto"
         r = client.post("/api/encoding", json={"mode": "tiles"})
         assert r.status_code == 200 and r.json()["status"]["encoding"]["mode"] == "tiles"
 

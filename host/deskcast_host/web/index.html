@@ -107,7 +107,7 @@
       <button class="secondary mini" type="button" data-fps="15">15</button>
       <button class="secondary mini" type="button" data-fps="20">20</button>
       <button class="secondary mini" type="button" data-fps="30">30</button>
-      <label title="适合播放视频/动画：整帧 JPEG 发送，帧率更高；静态文字建议用瓦片模式更清晰"><input type="checkbox" id="video-mode"> 视频模式（JPEG）</label>
+      <label title="自动：小变化用瓦片（文字清晰），大变化/滚动/视频自动整帧 JPEG（不从上到下慢刷）">编码 <select id="encoding-mode"><option value="auto">自动（推荐）</option><option value="tiles">瓦片（最清晰）</option><option value="jpeg">视频（JPEG）</option></select></label>
       <button id="btn-apply">应用投屏</button>
       <button id="btn-pattern" class="secondary">切回测试画面</button>
       <span id="src-state" class="muted"></span>
@@ -245,7 +245,7 @@ async function refreshStatus() {
       const el = document.querySelector(`input[name=mode][value="${s.source.mode}"]`);
       if (el) el.checked = true;
     }
-    if (s.encoding) $('video-mode').checked = s.encoding.mode === 'jpeg';
+    if (s.encoding) $('encoding-mode').value = s.encoding.mode;
     renderNotifs(s.notifications || []);
   } catch (e) {
     pill('pill-device', '服务未连接', 'err');
@@ -554,22 +554,24 @@ document.querySelectorAll('[data-fps]').forEach(btn => btn.addEventListener('cli
   $('fps').value = btn.dataset.fps;
   toast('FPS 设为 ' + btn.dataset.fps + '（点「应用投屏」生效）', 'ok', 2200);
 }));
-$('video-mode').addEventListener('change', async () => {
-  const jpeg = $('video-mode').checked;
+$('encoding-mode').addEventListener('change', async () => {
+  const mode = $('encoding-mode').value;
   try {
     await api('/api/encoding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: jpeg ? 'jpeg' : 'tiles', quality: 45 }),
+      body: JSON.stringify({ mode, quality: 55 }),
     });
-    if (jpeg) {
+    if (mode === 'auto') {
       $('fps').value = 30;
-      toast('已切到视频模式（JPEG），FPS 设为 30：点「应用投屏」生效', 'ok');
+      toast('编码：自动（小变化瓦片 / 大变化 JPEG）；已把 FPS 设为 30，点「应用投屏」生效', 'ok');
+    } else if (mode === 'jpeg') {
+      $('fps').value = 30;
+      toast('编码：视频（JPEG）；已把 FPS 设为 30，点「应用投屏」生效', 'ok');
     } else {
-      toast('已切到瓦片模式：文字更清晰', 'ok');
+      toast('编码：瓦片（文字最清晰）', 'ok');
     }
   } catch (e) {
-    $('video-mode').checked = !jpeg;
     toast('切换编码模式失败：' + e.message, 'err');
   }
 });

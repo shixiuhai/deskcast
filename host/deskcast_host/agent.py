@@ -71,10 +71,10 @@ class Agent:
         self.listen_port = int(port)
         self.settings_path = Path(settings_path) if settings_path is not None else None
         self._settings = load_settings(self.settings_path)
-        self.encoding = str(self._settings.get("encoding") or "tiles")
-        if self.encoding not in ("tiles", "jpeg"):
-            self.encoding = "tiles"
-        self.jpeg_quality = max(10, min(90, int(self._settings.get("jpeg_quality") or 45)))
+        self.encoding = str(self._settings.get("encoding") or "auto")
+        if self.encoding not in ("auto", "tiles", "jpeg"):
+            self.encoding = "auto"
+        self.jpeg_quality = max(10, min(90, int(self._settings.get("jpeg_quality") or 55)))
         if fps is None:
             fps = int(self._settings.get("fps") or 10)
         self.fps = max(1, min(30, int(fps)))
@@ -128,9 +128,9 @@ class Agent:
             save_settings(self._settings, self.settings_path)
 
     def set_encoding(self, mode: str, quality: int | None = None) -> dict:
-        """切换编码：tiles=只发变化瓦片（文字清晰）；jpeg=整帧 JPEG（视频更高帧率）。"""
-        if mode not in ("tiles", "jpeg"):
-            raise ValueError("encoding must be 'tiles' or 'jpeg'")
+        """切换编码：auto=小变化走瓦片、大变化自动整帧 JPEG；tiles=只发瓦片（最清晰）；jpeg=强制 JPEG。"""
+        if mode not in ("auto", "tiles", "jpeg"):
+            raise ValueError("encoding must be 'auto', 'tiles' or 'jpeg'")
         if quality is not None:
             self.jpeg_quality = max(10, min(85, int(quality)))
         self.encoding = mode
@@ -280,8 +280,11 @@ class Agent:
             self.devices.pop(dev_id, None)
             self.log.add(f"设备断开 {peer}（在线 {len(self.devices)}）")
 
+    # 自动模式：一次变化超过多少块瓦片就改用整帧 JPEG（避免慢速 TCP 下从上到下刷屏/幻灯片）
+    AUTO_JPEG_TILES = 90
+
     async def _send_loop(self, dev: DeviceSession) -> None:
-        """向设备发送画面：瓦片模式只发变化块；视频模式发整帧 JPEG（type=0x03）。"""
+        """向设备发送画面：auto 小变化发瓦片、大变化发整帧 JPEG；tiles 只发瓦片；jpeg 强制 JPEG。"""
         last_sent = None
         last_fid = -1
         last_enc = ""
@@ -298,7 +301,20 @@ class Agent:
                     dev.force_tiles.clear()
                     self.log.add(f"发送模式 -> {dev.peer}: {enc}")
                 if fid != last_fid and self.latest565 is not None:
-                    if enc == "jpeg":
+                    cur = self.latest565
+                    use_jpeg = (enc == "jpeg")
+                    tiles: list[int] = []
+                    if enc != "jpeg":
+                        tiles = ALL_TILES if last_sent is None else tile_diff(last_sent, cur)
+                        if dev.force_tiles:
+                            if last_sent is None:
+                                dev.force_tiles.clear()
+                            else:
+                                tiles = sorted(set(tiles) | dev.force_tiles)
+                                dev.force_tiles.clear()
+                        if enc == "auto" and len(tiles) > self.AUTO_JPEG_TILES and self.latest_img is not None:
+                            use_jpeg = True
+                    if use_jpeg:
                         img = self.latest_img
                         if img is not None:
                             last_fid = fid
@@ -311,16 +327,9 @@ class Agent:
                                 tiles_s += 1
                                 bytes_s += len(msg)
                                 frames_s += 1
+                                last_sent = cur
                     else:
-                        cur = self.latest565
                         last_fid = fid
-                        tiles = ALL_TILES if last_sent is None else tile_diff(last_sent, cur)
-                        if dev.force_tiles:
-                            if last_sent is None:
-                                dev.force_tiles.clear()
-                            else:
-                                tiles = sorted(set(tiles) | dev.force_tiles)
-                                dev.force_tiles.clear()
                         if tiles:
                             for batch in pack_tiles(tiles):
                                 msg = build_msg(cur, batch, seq)

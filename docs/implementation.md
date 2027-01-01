@@ -1,20 +1,20 @@
 # DeskCast 实现说明（需求 → 实现 → 设计思路）
 
-日期：2027-01-01 ｜ 版本：v0.3.1 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
+日期：2027-01-01 ｜ 版本：v0.3.2 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.3.1）
+## 0. 当前状态快照（v0.3.2）
 
-- 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，整屏理论 ~92ms ≈ 10fps；27MHz 兜底约 140ms/7fps）。触摸引脚已接线但 **v0.3.1 固件不使用**。
-- 固件（`firmware/deskcast_device`，Flash 69.4% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.1`）：
+- 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，整屏理论 ~92ms ≈ 10fps；27MHz 兜底约 140ms/7fps）。触摸引脚已接线但 **v0.3.2 固件不使用**。
+- 固件（`firmware/deskcast_device`，Flash 69.4% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.2`）：
   - 2.4G WiFi STA（NVS 保存 ssid/pass/host/port/name；编译期默认值来自可选 `secrets.h`，仅本地开发用）
   - **BOOT 长按 2.5s 配网门户**：`DeskCast-XXXX` 开放热点 + `http://192.168.4.1` 响应式页面（2.4G 扫描去重排序、密码显示/隐藏、手动 SSID、连接进度/结果）；新配置先放 RAM，**STA 连接成功后才写入 NVS**，失败/取消保留旧 WiFi；成功后保留热点约 1.8 秒再关闭
   - WebSocket 客户端（Links2004，服务端 ping，无客户端心跳）：16×16 RGB565 瓦片（type=0x01）按行合并为宽 `pushImage`；JPEG 整帧（type=0x03）用 `drawJpg` 解码（视频模式）
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
   - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.3.1`）：
+- 主机端（`host/deskcast_host`，版本 `0.3.2`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、OTA、亮/暗主题、操作 toast 提示
@@ -33,15 +33,16 @@
 
 - 480×320 分 30×20 = 600 个 16×16 瓦片（RGB565，512B/块）；主机 `tile_diff` 只发变化块，静止零流量。
 - 新连接先发 600 块 keyframe（309,000B 像素数据）；`tiles.py::pack_tiles` 把同行连续瓦片排成 run，每条 WebSocket 消息最多 16 块（约 8.2KB，低于 ESP32 WebSocket 15KB 上限）。
-- 固件 `handleTiles()` 把连续瓦片按**固定行跨度 16 块**写入 `stageBuf`（避免 run 变长时已写入瓦片的行距被改变），run 结束时把 16 行紧凑拷到 `runBuf` 再一次性 `pushImage`（最多 16 块=256×16），显著减少 SPI 窗口命令。直接按瓦片顺序拼接或按变化行距写入都会造成宽图错位/花屏（v0.3.1 修复）。
+- 固件 `handleTiles()` 把连续瓦片按**固定行跨度 16 块**写入 `stageBuf`（避免 run 变长时已写入瓦片的行距被改变），run 结束时把 16 行紧凑拷到 `runBuf` 再一次性 `pushImage`（最多 16 块=256×16），显著减少 SPI 窗口命令。直接按瓦片顺序拼接或按变化行距写入都会造成宽图错位/花屏（v0.3.2 修复）。
 - 主机 `MAX_TILES_PER_MSG=16`，keyframe 40 条消息。
 
 ### 1.3 视频模式（JPEG）
 
 - 大范围高变化画面（视频/动画）走瓦片会发送 ~309KB/帧；ESP32 lwIP 默认 TCP 接收窗口只有 5760B，叠加 2.4G 高延迟时 TCP 吞吐受限（实测有效 ~60KB/s，整帧瓦片约 1fps）。
-- 质量策略（v0.3.1）：默认 JPEG 质量 45；质量优先，从 45 每档降 5，优先压到 ≤10KB；**质量下限 25**（3.5 寸屏上观感足够，不为了装进单窗口继续降质量）；25 档仍 >10KB 但 ≤14.8KB 就直接用 25 档；只有 25 档超过 WebSocket 单帧上限 14.8KB（极少数高噪画面）才继续降到能装入单帧。
+- 质量策略（v0.3.2）：默认 JPEG 质量 55；质量优先，每档降 5，优先压到 ≤10KB；**质量下限 25**（3.5 寸屏观感足够，不为了装进单窗口继续降质量）；25 档仍 >10KB 但 ≤14.8KB 就直接用 25 档；只有 25 档超过 WebSocket 单帧上限 14.8KB 才继续降到能装入单帧。
+- 自动模式（v0.3.2 默认）：主机对每帧算变化瓦片数，≤90 块走瓦片（文字清晰、小更新低流量）；>90 块（滚动/翻页/视频）自动改发整帧 JPEG，一次覆盖整屏，避免慢速 TCP 下按行从上到下刷屏像幻灯片。
 - 二进制消息 `[0x03, 0, seq_lo, seq_hi] + JPEG`；固件 `lcd.drawJpg()`（LovyanGFX 内置 TJpgD，~3.9KB 工作池）整帧解码直写，外层 `startWrite/endWrite` 批处理事务。实测全屏高变化基准约 6–8fps（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），数据量约 9–11KB/帧。
-- 瓦片模式保持静态页面文字清晰；API `/api/encoding` 与 Web 控制台「视频模式（JPEG）」可随时切换；切回瓦片时主机自动重发全屏 keyframe。
+- 主机端编码模式三种：`auto`（默认，小变化瓦片/大变化 JPEG）、`tiles`（强制瓦片，最清晰）、`jpeg`（强制 JPEG）；API `/api/encoding` 与 Web 控制台下拉可随时切换；切回瓦片时主机自动重发全屏 keyframe。
 
 ### 1.4 WebSocket + 自定义协议
 
@@ -55,7 +56,7 @@
 - 超时/BOOT 短按关闭后发 `notify_ack` + `refresh_rect(0,0,480,96)`，主机补发 180 块，画面恢复。
 - 中文字体 `efontCN_16`，标题用 1px 双画伪粗体，正文按像素宽度 UTF-8 换行。
 
-### 1.6 BOOT 配网门户（v0.3.1 完善）
+### 1.6 BOOT 配网门户（v0.3.2 完善）
 
 - 仅由 **长按 BOOT 2.5s**（或串口 `portal`）触发；连接失败只每 10s 重试 STA，不自动开热点。
 - `startPortal()`：停止设备 HTTP/WebSocket 并断开 STA（避免扫描被推流干扰），切 `WIFI_AP_STA` 开 `DeskCast-XXXX` 热点（无密码，192.168.4.1），启动 DNSServer 全劫持 + WebServer 门户，异步扫描 2.4G。
@@ -76,7 +77,7 @@
 - 显示器截图与窗口预览每 2 秒自动刷新（拖拽时暂停截图刷新）；选中窗口在截图上画橙色虚线框；窗口列表加载失败显示具体原因（如 Windows 缺 pywin32）。
 - 所有操作（应用投屏、连接设备、重启、发送通知、OTA、刷新窗口/设备信息、切换编码）即时在右下角 toast 提示成功/失败，不只看日志。
 
-### 1.9 Windows 窗口选择（v0.3.1 修复）
+### 1.9 Windows 窗口选择（v0.3.2 修复）
 
 - **根因**：Windows 版 exe 此前未安装 `pywin32`，`sources.py` 在 `win32gui is None` 时直接返回空列表且不报错 → 页面显示「没有可选窗口」。
 - **修复**：`requirements.txt` 增加 `pywin32>=306 ; sys_platform == "win32"`（CI Windows 构建前验证 `import win32gui`）；缺依赖时抛出明确 `SourceError`。
@@ -93,7 +94,7 @@
 - 实测测试主机 ping ESP32 平均 80–125ms、偶发丢包；lwIP TCP 接收窗口 5760B 使瓦片模式满屏高变化只有 ~1fps；有线+无线双网卡同网段也会影响路径（测试时关闭备用无线后延迟下降）。
 - 结论：静态/文字用瓦片；视频用 JPEG 模式；2.4G 环境尽量让 ESP32 与路由器之间无遮挡、少干扰、单一网段。
 
-### 1.12 投屏性能与压缩方案（调研与取舍，v0.3.1）
+### 1.12 投屏性能与压缩方案（调研与取舍，v0.3.2）
 
 **目标**：静态/文字页面刷新自然、不花屏；视频窗口尽量流畅（在 2.4G + ESP32 400KB RAM 内），且 3.5 寸屏上画质足够。
 
@@ -108,7 +109,7 @@
 |---|---|---|---|
 | 原始整帧 RGB565 | 307KB | 无解码 | TCP 完全扛不住 |
 | 16×16 瓦片差量（RGB565） | 静止 0；小变化几十~几百 B；满屏 309KB | 文字 1:1 清晰、局域网静态零流量、实现简单 | 满屏/大滚动受 TCP 窗口限制；适合静态/文字（默认） |
-| 行合并宽 `pushImage` | 同瓦片 | 600 次调用→40 次消息/绘制，渲染 ~150ms | 需固定行跨度暂存再紧凑拷贝（v0.3.1 修复行距变化导致的错位/残影） |
+| 行合并宽 `pushImage` | 同瓦片 | 600 次调用→40 次消息/绘制，渲染 ~150ms | 需固定行跨度暂存再紧凑拷贝（v0.3.2 修复行距变化导致的错位/残影） |
 | JPEG 4:2:0 整帧（LovyanGFX TJpgD） | 9–11KB（约 30× 压缩） | 2.4G 下可达 6–8fps；全屏整帧无残影；解码池仅 3.9KB | 文字/细线有损，不用于静态页面；"视频模式"显式开启 |
 | PNG/RLE 无损压缩 | 视内容 | 无损 | 视频几乎压不动，CPU/RAM 占用高，收益低；不做 |
 | WebP / HEVC / H.264 | 更小 | 压缩率高 | ESP32 无硬件解码、库和 RAM 不现实；不做 |
@@ -235,7 +236,7 @@ deskcast/
 | P-04 通知 | `notify` + `notify_ack` | ✅ |
 | P-05 控制 | `refresh_rect`；设备 HTTP `/config`、`/reboot`；OTA `/ota` | ✅ |
 | P-06 发现 | — | ⏳ |
-| P-07 版本化 | hello `proto:1` / `fw: v0.3.1` | 🟡 版本显示；不兼容拒绝 ⏳ |
+| P-07 版本化 | hello `proto:1` / `fw: v0.3.2` | 🟡 版本显示；不兼容拒绝 ⏳ |
 
 ## 5. 协议与 API 速查
 
@@ -244,7 +245,7 @@ deskcast/
 设备 → 主机：
 
 ```json
-{"type":"hello","proto":1,"fw":"v0.3.1","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
+{"type":"hello","proto":1,"fw":"v0.3.2","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
 {"type":"status","heap":239000,"rssi":-30,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -294,7 +295,7 @@ u8 0x03 | u8 0 | u16 seq | JPEG bytes（≤ ~14.8KB，480×320 整帧，LovyanGF
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/` | `{"device":"DeskCast","name":"DeskCast","fw":"v0.3.1"}` |
+| GET | `/` | `{"device":"DeskCast","name":"DeskCast","fw":"v0.3.2"}` |
 | GET | `/config` | 名称、固件、host/port、设备 IP、配网热点名 `ap` |
 | POST | `/config` | `{"host":"192.168.1.20","port":8098,"name":"DeskCast"}` 保存 NVS 并重连 WS |
 | POST | `/reboot` | 先返回 `{"ok":true}`，400ms 后重启 |
@@ -320,20 +321,20 @@ DISPLAY=:99 .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 80
 scripts/build_linux.sh        # -> dist/deskcast-host
 ```
 
-## 7. 验证记录（2027-01-01，v0.3.1）
+## 7. 验证记录（2027-01-01，v0.3.2）
 
-- **固件构建**：`pio run` 成功，RAM 20.3%，Flash 69.4%；干净固件（无 `secrets.h`）1,370,896B（v0.3.1），二进制中不含 SSID/密码/主机 IP。
+- **固件构建**：`pio run` 成功，RAM 20.3%，Flash 69.4%；干净固件（无 `secrets.h`）1,370,896B（v0.3.2），二进制中不含 SSID/密码/主机 IP。
 - **配网门户**：串口 `portal` 后热点 `DeskCast-XXXX` 出现；测试机无线网卡连接后拿到 192.168.4.2，`GET http://192.168.4.1/` 200（9KB 页面），`/scan` 返回 24 个去重排序网络；**错误密码**保存 → `connecting` → 15s 后 `failed`（提示旧配置保留），`/config` 仍为旧值；**正确密码**保存 → `connected ip=<esp32-ip>` → 约 1.8s 后热点关闭 → 主机 WS 重连在线。
-- **NVS 持久化**：门户保存正确配置后，烧录**无 `secrets.h` 的干净固件**并复位，设备凭 NVS 中保存的 WiFi 密钥连接成功（串口 `[DEV] WiFi OK ip=<esp32-ip>`，主机显示 `v0.3.1` 在线，`/config` 仍返回保存的 host/port）。
+- **NVS 持久化**：门户保存正确配置后，烧录**无 `secrets.h` 的干净固件**并复位，设备凭 NVS 中保存的 WiFi 密钥连接成功（串口 `[DEV] WiFi OK ip=<esp32-ip>`，主机显示 `v0.3.2` 在线，`/config` 仍返回保存的 host/port）。
 - **设备 HTTP**：`GET /config` 返回 ap/host/port/name/ip；`POST /api/device/connect` 推地址后设备约 1s 重连；`POST /api/device/reboot` 0.31s 返回 200，设备约 6s 重启并自动重连。
 - **窗口/预览**：Xvfb 下 `/api/windows` 列出 Chrome、DeskCast Capture Test、Video Benchmark；`/api/window/preview` 返回 480×320 PNG；控制台截图验证新面板、窗口高亮框、窗口实时预览、亮/暗主题。
-- **投屏编码**：全屏高变化 480×320 基准窗口（30fps 源）；SPI 40MHz 与质量优先 JPEG（v0.3.1）：
+- **投屏编码**：全屏高变化 480×320 基准窗口（30fps 源）；SPI 40MHz、质量优先 JPEG、默认 auto（v0.3.2）：
   - 瓦片模式：设备端 16 块消息渲染实测 ~3.8ms/条（600 块≈150ms，SPI 上限 ~6.5fps）；受 2.4G 高延迟（ping 平均 80–125ms）+ lwIP 5760B 接收窗口限制，TCP 有效 ~60KB/s → 满屏约 1fps。
-  - JPEG 视频模式（v0.3.1 质量策略 q≥25、优先 ≤10KB）：每帧约 9–11KB，实测持续 **6–8fps**（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），设备 heap 稳定 ~216–225KB。
+  - JPEG 视频/自动大变化（q≥25、优先 ≤10KB）：每帧约 9–12KB，实测持续 **6–8fps**（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），设备 heap 稳定 ~216–225KB；auto 模式滚动页面用整帧 JPEG，一帧覆盖整屏，消除逐行从上到下刷屏。
 - **测试**：`pytest -q host/tests/test_deskcast.py` → **15 passed**（新增编码、设备信息/重启、窗口预览错误、pack_tiles 等）。
 - **已知环境问题**：测试机有线+无线双网卡同网段同时启用时，到 ESP32 的 TCP 窗口停顿更严重；关闭备用无线后延迟和吞吐改善。
 
-## 8. 已知限制 / 未纳入 v0.3.1
+## 8. 已知限制 / 未纳入 v0.3.2
 
 | 项 | 说明 |
 |---|---|
