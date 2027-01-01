@@ -171,8 +171,7 @@ deskcast/
     ├── deskcast_host/
     │   ├── __init__.py __version__ / __main__.py CLI/托盘/deskcast.json 初始化
     │   ├── agent.py            帧生产、设备会话、瓦片/JPEG 发送、通知、设备地址/信息/重启、OTA
-    │   ├── assets/             应用图标 deskcast.ico / deskcast.png（托盘/favicon/Windows exe）
-│   ├── settings.py         deskcast.json 读写
+    │   ├── settings.py         deskcast.json 读写
     │   ├── server.py           FastAPI 路由 + WebSocket + 页面/静态资源
     │   ├── sources.py          Pattern/Region/Window + Windows DWM/DPI + xdotool + window_png
     │   ├── dbus_notify.py      Linux 通知监听
