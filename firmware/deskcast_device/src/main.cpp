@@ -41,7 +41,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.3.0"
+#define FW_VERSION "v0.3.1"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -53,7 +53,8 @@ static const int PIN_RST  = 17;
 static const int PIN_BL   = 32;
 static const int PIN_BOOT = 0;
 
-static const uint32_t SPI_WRITE_HZ = 27000000;
+// ILI9488 SPI 写入时钟；40MHz 可把整屏刷新从 ~140ms 降到 ~92ms（长杜邦线不稳定时改回 27000000）。
+static const uint32_t SPI_WRITE_HZ = 40000000;
 static const int SCR_W = 480;
 static const int SCR_H = 320;
 static const int TILE  = 16;
@@ -929,7 +930,9 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
     if (length > 4 && payload[0] == 0x03) {
       // Video mode: JPEG frame [0x03, fmt=0, u16 seq] + JPEG bytes (<= ~14.8 KB).
       if (!toastActive) {
+        lcd.startWrite();
         lcd.drawJpg(payload + 4, length - 4, 0, 0, SCR_W, SCR_H);
+        lcd.endWrite();
         lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
         rxMsgs++;
       }

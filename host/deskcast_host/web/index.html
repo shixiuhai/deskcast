@@ -560,9 +560,14 @@ $('video-mode').addEventListener('change', async () => {
     await api('/api/encoding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: jpeg ? 'jpeg' : 'tiles', quality: 40 }),
+      body: JSON.stringify({ mode: jpeg ? 'jpeg' : 'tiles', quality: 45 }),
     });
-    toast(jpeg ? '已切到视频模式（JPEG）：适合播放视频/动画' : '已切到瓦片模式：文字更清晰', 'ok');
+    if (jpeg) {
+      $('fps').value = 30;
+      toast('已切到视频模式（JPEG），FPS 设为 30：点「应用投屏」生效', 'ok');
+    } else {
+      toast('已切到瓦片模式：文字更清晰', 'ok');
+    }
   } catch (e) {
     $('video-mode').checked = !jpeg;
     toast('切换编码模式失败：' + e.message, 'err');

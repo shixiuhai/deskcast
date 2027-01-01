@@ -74,7 +74,7 @@ class Agent:
         self.encoding = str(self._settings.get("encoding") or "tiles")
         if self.encoding not in ("tiles", "jpeg"):
             self.encoding = "tiles"
-        self.jpeg_quality = max(10, min(85, int(self._settings.get("jpeg_quality") or 40)))
+        self.jpeg_quality = max(10, min(90, int(self._settings.get("jpeg_quality") or 45)))
         if fps is None:
             fps = int(self._settings.get("fps") or 10)
         self.fps = max(1, min(30, int(fps)))
@@ -141,13 +141,30 @@ class Agent:
         return self.status()
 
     @staticmethod
-    def _encode_jpeg(img: Image.Image, quality: int, max_bytes: int = 14800) -> bytes | None:
-        """Encode a 480x320 frame to JPEG, lowering quality until it fits WS frame limit."""
-        for q in range(quality, 4, -8):
+    def _encode_jpeg(img: Image.Image, quality: int, prefer_bytes: int = 10000,
+                     hard_limit: int = 14800) -> bytes | None:
+        """整帧 JPEG 编码（质量优先）。
+
+        规则：从请求质量（默认 45）每档降 5，优先压到 prefer_bytes(≤10KB) 以内；
+        质量不低于 25（3.5 寸屏观感足够）；若 25 档仍大于 prefer_bytes 但不超过
+        WebSocket 单帧 hard_limit(14.8KB) 就直接用 25 档，不再继续降质量；
+        只有 25 档超过 14.8KB（极少数高噪画面）才继续降到能装进单帧。
+        """
+        q_hi = max(25, min(90, int(quality)))
+        data = None
+        for q in range(q_hi, 24, -5):
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
             data = buf.getvalue()
-            if len(data) <= max_bytes:
+            if len(data) <= prefer_bytes:
+                return data
+        if data is not None and len(data) <= hard_limit:
+            return data
+        for q in range(20, 4, -5):
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=q)
+            data = buf.getvalue()
+            if len(data) <= hard_limit:
                 return data
         return None
 

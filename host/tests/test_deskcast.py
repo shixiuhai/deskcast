@@ -250,7 +250,7 @@ def test_jpeg_encoding_mode(tmp_path):
     cfg_path = tmp_path / "deskcast.json"
     agent = Agent(fps=5, settings_path=cfg_path)
     img = Image.new("RGB", (W, H), (10, 20, 30))
-    data = Agent._encode_jpeg(img, 40)
+    data = Agent._encode_jpeg(img, 45)
     assert data is not None and data[:2] == b"\xff\xd8" and len(data) <= 14800
     st = agent.set_encoding("jpeg", 35)
     assert st["encoding"] == {"mode": "jpeg", "quality": 35}

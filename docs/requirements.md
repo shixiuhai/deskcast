@@ -1,6 +1,6 @@
-# DeskCast 需求设计（v0.3.0）
+# DeskCast 需求设计（v0.3.1）
 
-日期：2027-01-01 ｜ 状态：v0.3.0 已实现（BOOT 配网/NVS 持久化/瓦片+JPEG 投屏/Web 控制台均已实测；触摸 UI 归档到分支 `archive/touch-ui-v0.2.3`，当前版本不启用触摸） ｜ 工作名：**DeskCast**（桌面投屏）
+日期：2027-01-01 ｜ 状态：v0.3.1 已实现（BOOT 配网/NVS 持久化/瓦片+JPEG 投屏/Web 控制台均已实测；触摸 UI 归档到分支 `archive/touch-ui-v0.2.3`，当前版本不启用触摸） ｜ 工作名：**DeskCast**（桌面投屏）
 
 一句话：把 ESP32 + 3.5" 480×320 TFT 做成 Windows / Linux 电脑的「窗口投影 + 通知」局域网副屏。
 
@@ -19,7 +19,7 @@
 | 项 | 现状 |
 |---|---|
 | 主控 | ESP32-D0WD-V3 rev3.0，双核 240MHz，**4MB Flash，无 PSRAM**，30-pin DevKit V1，CP2102 USB-UART |
-| 屏幕 | 3.5" 480×320 SPI TFT（`480x320 V1.0` 红板），14 pin 排针（显示 VCC/GND/CS/RESET/DC/RS/SDI(MOSI)/SCK/LED/SDO(MISO) + 触摸 T_CLK/T_CS/T_DIN/T_DO/T_IRQ）；驱动 IC 实测为 **ILI9488**（invert=0，SPI 27MHz）；触摸 **XPT2046** 引脚已接线但 v0.3.0 固件不启用（归档），全部接线见 [wiring.md](wiring.md) |
+| 屏幕 | 3.5" 480×320 SPI TFT（`480x320 V1.0` 红板），14 pin 排针（显示 VCC/GND/CS/RESET/DC/RS/SDI(MOSI)/SCK/LED/SDO(MISO) + 触摸 T_CLK/T_CS/T_DIN/T_DO/T_IRQ）；驱动 IC 实测为 **ILI9488**（invert=0，SPI 27MHz）；触摸 **XPT2046** 引脚已接线但 v0.3.1 固件不启用（归档），全部接线见 [wiring.md](wiring.md) |
 | 喇叭 | 绿板小功放/播放模块，丝印未确认（MAX98357 / PAM8403 / DFPlayer 三者接法不同） |
 | 按键 | BOOT = GPIO0（可当用户键），EN = 复位 |
 | 原固件 | 已整片备份（wifi_densepose_csi_node，4MB）；烧 DesCast 会覆盖 |
@@ -57,7 +57,7 @@ Linux PC  ──┘  抓屏/通知/Web 控制台/OTA          └─ 配网页 +
 - **D-05 声音**：喇叭接好后播提示音（ding/alert）、按键音；静音/音量存 NVS；没接喇叭静默降级。
 - **D-06 页面**：投影页 / 待机时钟页 / 通知历史页 / 设置信息页（IP、RSSI、主机、fps、heap、版本、亮度）。
 - **D-07 按键**：BOOT 短按 = 关通知/翻页；长按 2s = 菜单/重连；开机时不按住（避免进下载模式）。
-- **D-08 触摸（已归档）**：v0.2.1-v0.2.3 的 XPT2046 驱动/4 点校准/点按关通知已归档到分支 `archive/touch-ui-v0.2.3`，当前 v0.3.0 不启用触摸。
+- **D-08 触摸（已归档）**：v0.2.1-v0.2.3 的 XPT2046 驱动/4 点校准/点按关通知已归档到分支 `archive/touch-ui-v0.2.3`，当前 v0.3.1 不启用触摸。
 - **D-12 屏上 WiFi/状态 UI（已归档）**：v0.2.3 的右上角 WiFi 按钮、状态菜单、扫描/键盘/NTP 页面已归档，当前版本已移除。
 - **D-09 OTA**：设备在 STA 连网后启动 HTTP 服务（`GET /` 版本、`POST /ota` 上传，`Update` 库写备用 app 分区，成功后重启）；双 app 分区；上传失败不切换（旧固件继续运行）；自动回滚未做（需手动重刷）。配网门户与设备 HTTP 共用 80 端口、互斥启停。
 - **D-10 统计**：收包数、fps、丢包、RSSI、heap 上报给主机并在设置页显示。

@@ -122,7 +122,7 @@ curl -X POST http://127.0.0.1:8098/api/notify \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">curl -X POST http://127.0.0.1:8098/api/encoding \
-  -H 'Content-Type: application/json' -d '{"mode":"jpeg","quality":40}'
+  -H 'Content-Type: application/json' -d '{"mode":"jpeg","quality":45}'
 // 切回瓦片模式
 curl -X POST http://127.0.0.1:8098/api/encoding \
   -H 'Content-Type: application/json' -d '{"mode":"tiles"}'</pre>
@@ -156,7 +156,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
   "address": "192.168.1.50",
   "host": "192.168.1.20",
   "port": 8098,
-  "device": {"ok": true, "device": "DeskCast", "fw": "v0.3.0", "name": "DeskCast", "host": "192.168.1.20", "port": 8098}
+  "device": {"ok": true, "device": "DeskCast", "fw": "v0.3.1", "name": "DeskCast", "host": "192.168.1.20", "port": 8098}
 }</pre>
       </div>
       <p>地址可以只写 IP（<code class="inline">192.168.1.50</code>）或 <code class="inline">主机:端口</code>（设备 HTTP 端口，默认 80）。连接失败（设备不在线/不在同一网段/超时）返回 HTTP 502；地址格式错误返回 400。成功后会保存到用户配置目录，下次启动控制台自动填入。</p>
@@ -175,10 +175,10 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{
-  "version": "0.3.0",
+  "version": "0.3.1",
   "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
              "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
-  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.0",
+  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.1",
                "rssi": -35, "heap": 234896, "fps": 10, "tiles_s": 12, "bytes_s": 6144, "online_s": 42.1}],
   "notifications": [],
   "settings": {"device_address": "192.168.1.50", "listen_port": 8098}
@@ -209,7 +209,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片。设备 → 主机：</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
-        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.0","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
+        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.1","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
 {"type":"status","heap":238000,"rssi":-25,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -236,7 +236,7 @@ count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col<
       <p>ESP32 连上 WiFi 后在局域网监听 80 端口：</p>
       <table class="api">
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
-        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.0"}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.1"}</code></td></tr>
         <tr><td>GET</td><td><code class="inline">/config</code></td><td>名称、固件、主机地址/端口、设备 IP、配网热点名（<code class="inline">ap</code>）</td></tr>
         <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098,"name":"DeskCast"}</code>（<code class="inline">name</code> 可选），保存 NVS 并立即重连 WebSocket</td></tr>
         <tr><td>POST</td><td><code class="inline">/reboot</code></td><td>返回 <code class="inline">{"ok":true}</code> 后约 200ms 重启设备</td></tr>
