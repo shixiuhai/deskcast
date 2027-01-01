@@ -1,0 +1,14 @@
+# build / runtime artifacts
+.pio/
+build.log
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+host/.venv/
+host/build/
+host/dist/
+*.spec
+# private / secrets (never commit)
+docs/private-notes.md
+firmware/**/include/secrets.h

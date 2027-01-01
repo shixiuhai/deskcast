@@ -1,0 +1,8 @@
+# Runtime requirements
+-r requirements.txt
+# Tests
+pytest>=8
+httpx>=0.27
+# Desktop tray + packaging
+pystray>=0.19
+python-xlib>=0.33 ; sys_platform == "linux"

@@ -1,0 +1,101 @@
+# DeskCast
+
+ESP32 + 3.5" 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通知**」副屏。
+主机端（Windows / Linux 同一套代码）启动后内置 **Web 管理台**（默认 `http://<主机IP>:8098/`），在浏览器里选显示器/框选区域、发通知、看设备状态；ESP32 端用 16×16 瓦片增量直写屏幕，并显示中文通知浮层。
+
+> DeskCast 专注「窗口/区域投影 + 通知」：不做系统资源看板，不做语音，不做视频播放。
+
+## 当前已实现（2027-01-01）
+
+- **瓦片投影**：主机抓屏 → 16×16 RGB565 差分 → WebSocket 二进制帧 → ESP32 `pushImage` 直写（无整帧缓冲）；静止零流量，keyframe 600 块。
+- **Web 控制台** `:8098`：设备状态（IP/RSSI/heap/帧率/带宽）、当前输出预览、显示器截图拖拽框选区域、源切换（测试画面 / 屏幕区域）、通知测试与历史、实时日志。
+- **通知**：`POST /api/notify` 与 CLI `notify` 子命令；设备端顶部 96px 中文浮层（LovyanGFX `efontCN_16`），超时或 BOOT 键关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
+- **测试画面源**：时钟 + 伪终端 + 色条 + 移动块，用于不发抓屏也能验证链路。
+- **AP 配网**：长按 BOOT 2.5s 开 SoftAP（`DeskCast-XXXX`），手机连上访问 `http://192.168.4.1` 选 2.4G WiFi + 填主机地址；保存 NVS，连上后自动关热点；连接失败只重试 STA，不自动开 AP。
+- **分区表**：自定义 4MB 分区（OTA 双 app 各 1.875MB），当前固件占 68.2%。
+- **抓屏源**：测试画面；显示器区域抓屏（`mss`，X11/Windows）；窗口列表 + 跟随抓屏（Linux X11 `xdotool`、Windows `pywin32`；Xvfb 实测）；Wayland portal 待实现。
+- **OTA**：Web 控制台选 `.bin` 上传 → 设备 `/ota`（Update 库写备用 app 分区）→ 自动重启；实测 v0.2.0→v0.2.1 成功。
+- **桌面集成**：Linux D-Bus 桌面通知监听（`--notify-listen`）；托盘模式（pystray，`--no-tray` 可关）；PyInstaller 单文件（`scripts/build_linux.sh` 已构建验证，Windows 用 `build_windows.ps1` / CI）。
+- **测试/CI**：`pytest` 11 项通过；GitHub Actions 构建固件 + 测试 + Linux/Windows 单文件。
+
+## 文档
+
+- [需求设计](docs/requirements.md) — 功能/非功能需求、协议草案、验收标准、里程碑
+- [实现说明](docs/implementation.md) — 设计思路、架构图、**需求→代码对照**、协议与 API、运行方法、技术债、路线图
+- [3.5" TFT ↔ ESP32 接线](docs/wiring.md) — 实测点亮的接线表 + ESP32 针脚位置图
+- [开发与发布指南](docs/development.md) — 环境搭建、代码地图、改代码/加功能、编译烧录、打包发布、故障排查、交接清单
+
+## 快速开始
+
+### 1) 烧录固件
+
+```bash
+# 可选：WiFi/主机默认值放 firmware/deskcast_device/include/secrets.h（已 .gitignore）；
+# 也可以不写，上电后长按 BOOT 2.5s 用手机配网（http://192.168.4.1）
+# 若 /dev/ttyUSB0 被其他程序占用（fuser -v /dev/ttyUSB0），先停掉
+export PLATFORMIO_CORE_DIR=~/.platformio
+cd firmware/deskcast_device
+pio run -t upload
+```
+
+### 2) 启动主机端（Linux；Windows 由 CI/脚本打包）
+
+```bash
+cd host
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m deskcast_host --host 0.0.0.0 --port 8098 --fps 10
+```
+
+（真实桌面默认显示托盘；无桌面/服务器用 `--no-tray`，如 `DISPLAY=:99 ... --no-tray`。Linux 单文件：`scripts/build_linux.sh` → `dist/deskcast-host`。）
+
+### 3) 使用
+
+- 浏览器打开 `http://<主机IP>:8098/` → 选显示器、截图拖拽框选、点「应用投屏」。
+- 发通知：
+
+```bash
+.venv/bin/python -m deskcast_host notify "构建完成" "耗时 42s"
+# 或
+curl -X POST http://127.0.0.1:8098/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"测试通知","body":"中文正文","priority":"normal","sound":"ding"}'
+```
+
+- 设备连上后：屏幕显示实时画面；通知从顶部弹出浮层，4–30s 自动消失或按 BOOT 键关闭。
+
+## 目录
+
+```
+deskcast/
+├── LICENSE               MIT
+├── docs/                 需求 / 实现 / 开发指南 / 接线
+├── firmware/
+│   ├── tft_bringup/      屏幕点亮与面板配置诊断（ILI9488/ST7796 × invert 轮换）
+│   └── deskcast_device/  ESP32 固件：WiFi + 瓦片渲染 + 通知浮层
+└── host/
+    ├── deskcast_host/    Python 主机端（FastAPI + WebSocket + Web 控制台）
+    │   └── web/index.html
+    └── tools/test_window.py  区域抓取测试窗口
+```
+
+## 路线图（详见 implementation.md §8–§9）
+
+- [x] 自定义分区表（OTA 双 app 各 1.875MB）
+- [x] AP 配网门户：长按 BOOT 2.5s 开 `DeskCast-xxxx`，手机访问 `192.168.4.1` 配置，成功后关 AP
+- [x] OTA 固件上传（`/api/ota` → 设备 `/ota`，实测通过）；自动回滚待做
+- [x] 窗口列表 + 选窗口跟随抓屏（Linux X11 xdotool / Windows pywin32）；WGC 抗遮挡与 Wayland portal 待做
+- [x] Linux 单文件托盘可执行（PyInstaller 已构建验证；Windows 由 CI/脚本打包）
+- [x] Linux D-Bus 通知监听（`--notify-listen`）
+- [ ] Windows 实机联调、WGC 抗遮挡、Wayland portal、Windows MSIX 通知
+- [ ] 提示音（确认喇叭模块）、触摸、token、UDP 发现、24h 稳定性测试
+
+## 公开仓库约定
+
+- 不提交：私有笔记、`include/secrets.h`（WiFi 凭据）、`.venv`、`.pio`、日志与构建产物（见 `.gitignore`）。
+- 命名：目录/文件用语义名，不用 `m0/m1/m2` 之类的阶段编号。
+- Python 使用包名绝对导入（`from deskcast_host.tiles import ...`），不用相对导入。
+
+## 授权协议
+
+本项目使用 [MIT License](LICENSE)。

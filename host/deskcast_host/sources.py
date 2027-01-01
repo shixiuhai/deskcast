@@ -1,0 +1,302 @@
+"""Frame sources for DeskCast host.
+
+Supported sources:
+  * PatternSource  - built-in animated test pattern (no desktop needed)
+  * RegionSource   - capture a desktop rectangle (mss; X11 / Windows / macOS)
+  * WindowSource   - follow a selected window's geometry and capture it
+                     (X11 via xdotool, Windows via pywin32; Wayland portal is a
+                     separate future source)
+
+All imports live at the top of the file (project convention).
+"""
+from __future__ import annotations
+
+import io
+import os
+import platform
+import shutil
+import subprocess
+import time
+
+from PIL import Image
+
+try:
+    import mss
+except Exception:  # pragma: no cover - optional at import time
+    mss = None
+
+try:  # Windows only; absent on Linux/macOS
+    import win32gui
+except Exception:  # pragma: no cover
+    win32gui = None
+
+from deskcast_host.pattern import make_pattern_frame
+from deskcast_host.tiles import W, H
+
+
+class SourceError(RuntimeError):
+    """Raised when a frame source cannot capture (no display, window closed, ...)."""
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+def _parse_xdotool_geometry(output: str) -> dict:
+    """Parse `xdotool getwindowgeometry --shell` output into a rect dict."""
+    geo: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            geo[k.strip()] = v.strip()
+    return {
+        "left": int(geo["X"]),
+        "top": int(geo["Y"]),
+        "width": max(1, int(geo["WIDTH"])),
+        "height": max(1, int(geo["HEIGHT"])),
+    }
+
+
+def _run(cmd: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _sct_grab(rect: dict, sct_holder: list) -> Image.Image:
+    """Grab a rect with a cached mss instance and convert to a 480x320 PIL image."""
+    if mss is None:
+        raise SourceError("mss 不可用：请先安装 requirements.txt 依赖")
+    if not sct_holder:
+        try:
+            sct_holder.append(mss.mss())
+        except Exception as e:
+            raise SourceError(f"无法打开显示抓取（DISPLAY 是否设置？）: {e}") from e
+    try:
+        shot = sct_holder[0].grab(rect)
+    except Exception as e:
+        raise SourceError(f"抓取失败: {e}") from e
+    img = Image.frombytes("RGB", shot.size, shot.rgb)
+    if img.size != (W, H):
+        img = img.resize((W, H), Image.BILINEAR)
+    return img
+
+
+def _close_sct(sct_holder: list) -> None:
+    if sct_holder:
+        try:
+            sct_holder[0].close()
+        except Exception:
+            pass
+        sct_holder.clear()
+
+
+# --------------------------------------------------------------------------
+# sources
+# --------------------------------------------------------------------------
+class PatternSource:
+    kind = "pattern"
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def grab(self) -> Image.Image:
+        img = make_pattern_frame(time.time(), self.n)
+        self.n += 1
+        return img
+
+    def close(self) -> None:
+        pass
+
+
+class RegionSource:
+    """Capture a rectangle of the desktop and resize it to 480x320."""
+
+    kind = "region"
+
+    def __init__(self, left: int = 0, top: int = 0, width: int = 480, height: int = 320) -> None:
+        self.rect = {
+            "left": int(left), "top": int(top),
+            "width": max(1, int(width)), "height": max(1, int(height)),
+        }
+        self._sct: list = []
+
+    def grab(self) -> Image.Image:
+        return _sct_grab(self.rect, self._sct)
+
+    def close(self) -> None:
+        _close_sct(self._sct)
+
+
+class WindowSource:
+    """Follow one window and capture its current geometry.
+
+    Linux X11 needs `xdotool`; Windows needs `pywin32` for window geometry.
+    If the window is covered by another window the captured pixels follow
+    what is on screen (occlusion-free WGC capture can be added later).
+    """
+
+    kind = "window"
+
+    def __init__(self, window_id: str, title: str = "") -> None:
+        self.window_id = str(window_id)
+        self.title = title
+        self._sct: list = []
+
+    def _geometry(self) -> dict:
+        system = platform.system()
+        if system == "Windows":
+            if win32gui is None:
+                raise SourceError("Windows 窗口抓取需要安装 pywin32")
+            try:
+                hwnd = int(self.window_id)
+                if not win32gui.IsWindow(hwnd):
+                    raise SourceError("窗口不存在或已关闭")
+                if win32gui.IsIconic(hwnd):
+                    raise SourceError("窗口已最小化")
+                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            except SourceError:
+                raise
+            except Exception as e:
+                raise SourceError(f"获取窗口位置失败: {e}") from e
+            if right - left < 20 or bottom - top < 20:
+                raise SourceError("窗口尺寸无效")
+            return {"left": left, "top": top, "width": right - left, "height": bottom - top}
+
+        if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+            raise SourceError("窗口抓取需要 X11 DISPLAY 与 xdotool")
+        try:
+            r = _run(["xdotool", "getwindowgeometry", "--shell", self.window_id])
+        except Exception as e:
+            raise SourceError(f"获取窗口位置失败: {e}") from e
+        if r.returncode != 0 or "WIDTH=" not in r.stdout:
+            raise SourceError("窗口不存在或已关闭")
+        return _parse_xdotool_geometry(r.stdout)
+
+    def grab(self) -> Image.Image:
+        return _sct_grab(self._geometry(), self._sct)
+
+    def close(self) -> None:
+        _close_sct(self._sct)
+
+
+# --------------------------------------------------------------------------
+# enumeration / screenshots
+# --------------------------------------------------------------------------
+def list_monitors() -> list[dict]:
+    """Return physical monitors (index 0 = virtual union of all monitors is skipped)."""
+    if mss is None:
+        raise SourceError("mss 不可用：请先安装 requirements.txt 依赖")
+    try:
+        with mss.mss() as sct:
+            mons = list(sct.monitors)
+    except Exception as e:
+        raise SourceError(f"无法枚举显示器（DISPLAY 是否设置？）: {e}") from e
+    out: list[dict] = []
+    for i, m in enumerate(mons):
+        if i == 0:
+            continue
+        out.append({
+            "index": i,
+            "left": int(m["left"]), "top": int(m["top"]),
+            "width": int(m["width"]), "height": int(m["height"]),
+            "name": f"显示器 {i}",
+        })
+    return out
+
+
+def list_windows() -> list[dict]:
+    """List visible top-level windows.
+
+    Returns entries: {"id": str, "title": str, "x", "y", "width", "height"}.
+    Linux X11 uses xdotool; Windows uses pywin32. Wayland/headless returns [].
+    """
+    system = platform.system()
+    if system == "Windows":
+        if win32gui is None:
+            return []
+        windows: list[dict] = []
+
+        def _cb(hwnd, _extra):
+            try:
+                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                    return True
+                title = win32gui.GetWindowText(hwnd)
+                if not title:
+                    return True
+                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                if right - left < 80 or bottom - top < 60:
+                    return True
+                windows.append({
+                    "id": str(hwnd), "title": title,
+                    "x": int(left), "y": int(top),
+                    "width": int(right - left), "height": int(bottom - top),
+                })
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(_cb, None)
+        except Exception:
+            return []
+        return windows
+
+    # Linux / X11
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        return []
+    try:
+        r = _run(["xdotool", "search", "--onlyvisible", "--name", ".*"])
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for wid in r.stdout.split():
+        try:
+            name_r = _run(["xdotool", "getwindowname", wid])
+            title = name_r.stdout.strip()
+            if not title:
+                continue
+            geo_r = _run(["xdotool", "getwindowgeometry", "--shell", wid])
+            if geo_r.returncode != 0 or "WIDTH=" not in geo_r.stdout:
+                continue
+            rect = _parse_xdotool_geometry(geo_r.stdout)
+            if rect["width"] < 80 or rect["height"] < 60:
+                continue
+            key = (title, rect["left"], rect["top"], rect["width"], rect["height"])
+            if key in seen:  # frame/child duplicates from some toolkits
+                continue
+            seen.add(key)
+            out.append({
+                "id": str(wid), "title": title,
+                "x": rect["left"], "y": rect["top"],
+                "width": rect["width"], "height": rect["height"],
+            })
+        except Exception:
+            continue
+    return out
+
+
+def screenshot_png(monitor: int = 1, max_width: int = 960) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
+    """Grab a full monitor and return (png_bytes, original_size, scaled_size)."""
+    if mss is None:
+        raise SourceError("mss 不可用：请先安装 requirements.txt 依赖")
+    try:
+        with mss.mss() as sct:
+            mons = list(sct.monitors)
+            if monitor < 1 or monitor >= len(mons):
+                if len(mons) <= 1:
+                    raise SourceError("没有可用的显示器（headless？）")
+                monitor = 1
+            m = mons[monitor]
+            shot = sct.grab(m)
+            img = Image.frombytes("RGB", shot.size, shot.rgb)
+    except SourceError:
+        raise
+    except Exception as e:
+        raise SourceError(f"截屏失败: {e}") from e
+    orig = img.size
+    if img.width > max_width:
+        img = img.resize((max_width, int(img.height * max_width / img.width)), Image.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), orig, img.size

@@ -1,0 +1,347 @@
+# DeskCast 开发与发布指南
+
+面向接手项目的开发者：环境搭建、代码地图、怎么改/加功能、怎么编译烧录、怎么运行和发布、常见故障、交接清单。
+配套文档：[需求](requirements.md) ｜ [实现说明](implementation.md) ｜ [接线](wiring.md)。
+
+---
+
+## 1. 仓库地图：每块代码干什么、改哪里
+
+```
+deskcast/
+├── docs/                         需求 / 实现 / 开发指南 / 接线
+├── firmware/
+│   ├── tft_bringup/              屏幕点亮诊断固件（轮换 4 种面板配置）
+│   │   └── src/main.cpp
+│   └── deskcast_device/          正式设备固件（WiFi + 瓦片 + 通知）
+│       ├── platformio.ini
+│       ├── include/secrets.h     WiFi/主机地址（本地生成，不进 git）
+│       └── src/main.cpp
+└── host/
+    ├── requirements.txt          Python 依赖
+    ├── deskcast_host/
+    │   ├── __init__.py           版本号 __version__
+    │   ├── __main__.py           CLI 入口（起服务 / notify 子命令）
+    │   ├── agent.py              核心：帧生产、设备会话、瓦片发送、通知、日志
+    │   ├── server.py             FastAPI 路由 + WebSocket
+    │   ├── sources.py            抓屏源（测试画面 / 区域抓屏 / 截屏 / 显示器列表）
+    │   ├── pattern.py            内置测试画面
+    │   ├── tiles.py              瓦片协议（16×16、RGB565、打包）
+    │   └── web/index.html        Web 控制台（原生 HTML/CSS/JS，无构建步骤）
+    └── tools/test_window.py      480×320 动画测试窗口（验证区域抓屏）
+```
+
+### 1.1 固件 `firmware/deskcast_device/src/main.cpp`
+
+按顺序分成几块，改对应位置即可：
+
+| 区块 | 作用 | 常见修改 |
+|---|---|---|
+| 顶部常量 | 引脚（SCK18/MOSI23/MISO19/CS4/DC16/RST17/BL32）、SPI 频率 27MHz、屏幕 480×320、TOAST_H=96、浮层颜色 | 换引脚/换 SPI 频率（可试 40MHz，杜邦线要短）/改浮层高度 |
+| `class LGFX` | LovyanGFX 的 ILI9488 配置（SPI DMA、rotation、color depth） | 换屏型号时改 Panel 类；invert/rgb_order 看实际显示 |
+| `tileBuf`/计数器/浮层状态 | 接收缓冲与 toast 文本缓存 | 增大 toast 文本缓存需看剩余 RAM（当前 heap ~238KB 空闲） |
+| `drawStatus()` | 启动时 WiFi/WS 状态页 | 改启动提示 |
+| `utf8Next/takeLine/showToast/dismissToast` | 中文通知浮层的换行、绘制、关闭与刷新请求 | 浮层布局/颜色/字体（只链接了 `efontCN_16`，换字号要重看 Flash 占比） |
+| `handleTiles()` | 解析二进制瓦片帧并 `pushImage`；浮层显示时跳过顶部 96px | 协议字段改这里时必须同步改 `host/deskcast_host/tiles.py` 与 `docs/implementation.md §5` |
+| `handleText()` / `wsEvent()` | 解析 `notify` JSON、hello、状态上报、重连 | 新增 JSON 消息时在这里加分支，并在 `agent.py::handle_device` 处理 |
+| `setup()/loop()` | WiFi 连接/重试、WS 连接、BOOT 键、toast 超时、5s 状态上报 | 改重连间隔、状态上报周期 |
+
+**注意**：固件链接了 `efontCN_16` 中文字体，已启用自定义分区表（`firmware/deskcast_device/partitions.csv`，OTA 双 app 各 1.875MB）；当前占 68.2%（1,340KB / 1,966KB），新增功能前先看 `pio run` 的 Flash 占比。
+
+### 1.2 固件 `firmware/tft_bringup/src/main.cpp`
+
+屏幕点亮诊断固件：上电每 4 秒轮换 `ILI9488(invert=0/1)`、`ST7796(invert=0/1)`（红/绿/蓝/黄底 + 大字），按 BOOT 立即切换。换屏或屏幕不亮时先刷它确认面板配置，再改 `deskcast_device` 的 `LGFX` 类。
+
+### 1.3 主机端 `host/deskcast_host/`
+
+| 文件 | 作用 | 修改要点 |
+|---|---|---|
+| `tiles.py` | 屏幕尺寸 W/H、TILE=16、`to565`、`tile_diff`、`build_msg` | 改瓦片尺寸/像素格式时，必须同步固件 `handleTiles` 与协议文档 |
+| `pattern.py` | 测试画面（时钟/伪终端/色条/移动块），用 Pillow 画 | 想加新测试元素改 `make_pattern_frame()` |
+| `sources.py` | `PatternSource`、`RegionSource`（mss 区域抓屏 + 缩放）、`WindowSource`（跟随窗口几何 + mss）、`list_monitors()`、`list_windows()`、`screenshot_png()` | **新增抓屏源**：实现 `grab() -> PIL.Image` 和 `close()`；在 `Agent.set_source()` 加分支；`server.py /api/source` 放行；`web/index.html` 加选项。窗口枚举：Linux X11 用 xdotool，Windows 用 pywin32；Wayland portal 可另加类 |
+| `dbus_notify.py` | Linux 桌面通知监听：起 `dbus-monitor` 子进程抓 `Notify`，解析 app/title/body 后转发 agent | 改过滤条件/解析（`parse_dbus_monitor_block` 有单测）；用 `--notify-listen` 开启 |
+| `deskcast_main.py` + `scripts/build_*` | PyInstaller 入口与 Linux/Windows 单文件打包脚本 | 打包命令改动同步 `scripts/`、`.github/workflows/ci.yml` 与发布说明 |
+| `agent.py` | `Agent`：`_producer_loop` 产帧；`handle_device` 收设备 JSON；`_send_loop` keyframe+差分发送；`send_notify`；`refresh_rect` 强制重发；`status()` | 新增协议消息 → 在 `handle_device` 的 `if t == ...` 分支加；新增状态字段 → `status()` 加 |
+| `server.py` | FastAPI：`/`、`/ws/device`、`/api/status|monitors|screenshot|preview|source|notify|notifications|logs` | 新增接口：加路由函数，返回 JSON；Web 页面在 `web/index.html` 调用 |
+| `web/index.html` | Web 控制台：顶部状态 pill、投屏源（显示器截图 + 拖拽框选 + 预览）、通知表单/历史、日志。原生 JS，无打包 | 改完刷新浏览器（强刷）。所有请求走 `/api/*`；不要在页面里写死主机 IP |
+| `__main__.py` | CLI：`python -m deskcast_host [--host --port --fps --notify-listen --no-tray]`；`notify` 子命令；桌面托盘（pystray） | 新增子命令按 `_notify_cli` 模式加；托盘菜单位于 `_run_with_tray()`，Linux 用 `PYSTRAY_BACKEND=xorg`，失败自动回退前台服务 |
+| `tools/test_window.py` | 480×320 动画 Tk 窗口，验证区域/窗口抓屏 | 需要 `DISPLAY`（无桌面用 Xvfb） |
+| `tests/test_deskcast.py` | pytest 单元/API 测试（11 项：瓦片协议、RGB565、通知、D-Bus 解析、HTTP API 等） | 改动协议/API 时同步补测试 |
+
+---
+
+## 2. 环境搭建（一次性）
+
+### 2.1 主机端 Python
+
+要求 Linux / Windows，Python 3.10+（当前在 Ubuntu 22.04 / Python 3.10.12 上运行）。
+
+```bash
+cd host
+python3 -m venv --system-site-packages .venv     # 复用系统里的 fastapi/uvicorn/PIL/numpy
+.venv/bin/pip install -r requirements.txt        # 主要装 mss（本机已装）
+# 干净机器上可直接：python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+
+依赖：`fastapi uvicorn websockets pillow numpy mss`（可选后续：`pystray`、`pyinstaller`、Linux 通知监听用 dbus 库、Windows 抓窗用 pywgc / windows-capture）。
+
+### 2.2 固件工具链（PlatformIO）
+
+```bash
+python3 -m venv ~/.venvs/pio
+~/.venvs/pio/bin/pip install platformio
+export PLATFORMIO_CORE_DIR=~/.platformio
+~/.venvs/pio/bin/pio --version     # 本机实测 6.2.0
+```
+
+`platformio.ini` 里 **固定 `platform = espressif32@6.13.0`**（Arduino core 2.x）。首次编译会下载工具链/框架（约 500–700MB，几分钟）。不要把平台升到 9.0.0：会额外拉 RISC-V 工具链（>1GB）且容易断流（见 §7）。
+
+### 2.3 WiFi / 主机地址配置（`secrets.h`，不进 git）
+
+```bash
+cd firmware/deskcast_device/include
+cat > secrets.h <<'EOF'
+#pragma once
+#define WIFI_SSID "你的2.4G WiFi名"
+#define WIFI_PASS "WiFi密码"
+#define HOST_IP   "192.168.1.100"   // 运行主机端的电脑 IP（和 ESP32 同一局域网）
+#define HOST_PORT 8098
+EOF
+chmod 600 secrets.h
+```
+
+ESP32 只支持 2.4GHz WiFi；PC 和 ESP32 必须在同一可互相访问的局域网（路由器不要开客户端隔离）。主机建议 DHCP 保留 IP。
+
+配网：**长按 BOOT 2.5 秒** 开启 SoftAP `DeskCast-xxxx`，手机连上后访问 `http://192.168.4.1`，选择 2.4G WiFi 并填写主机 IP/端口；保存后设备连上 WiFi 会自动关闭热点（连接失败只重试 STA，不会自动开 AP；再长按 BOOT 可重新进入配网）。`secrets.h` 只是编译期默认值（NVS 配置优先）。
+
+### 2.4 固件分区（已启用）
+
+`firmware/deskcast_device/partitions.csv` 已启用，并在 `platformio.ini` 里通过 `board_build.partitions = partitions.csv` 引用：
+
+```csv
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x5000
+otadata,  data, ota,     0xe000,   0x2000
+app0,     app,  ota_0,   0x10000,  0x1E0000
+app1,     app,  ota_1,   0x1F0000, 0x1E0000
+```
+
+（4MB Flash；app 各 1.875MB。当前固件占 68.2%（1,340KB / 1,966KB）。改分区后首次需要 USB 重新烧录 bootloader/分区表/app。）
+
+---
+
+## 3. 固件：编译、烧录、调试
+
+### 3.1 编译 & 烧录
+
+```bash
+# 如果 /dev/ttyUSB0 被其他程序占用（fuser -v /dev/ttyUSB0 可查），先停掉该程序
+fuser -v /dev/ttyUSB0 2>&1 || true       # 正常应无占用
+
+export PLATFORMIO_CORE_DIR=/root/.platformio
+cd firmware/deskcast_device
+~/.venvs/pio/bin/pio run              # 编译；产物 .pio/build/esp32dev/firmware.bin
+~/.venvs/pio/bin/pio run -t upload    # 烧录（CP2102 自动复位，约 15–30s）
+```
+
+串口日志（115200，8N1）：
+
+```bash
+~/.venvs/pio/bin/pio device monitor -b 115200     # Ctrl+C 退出（会占用串口）
+# 或临时用 Python/pyserial 读（参考本文 §5 的验证方法）
+```
+
+上电后串口会打印 `[DEV] WiFi OK ip=...`、`WS connected`、`BIN ...`、`toast shown` 等；设备 IP 由路由器 DHCP 分配（串口日志/路由器里可看）。
+
+串口调试命令（发一行文本）：`status` 打印状态；`portal` 打开配网 SoftAP（等同长按 BOOT 2.5s）；`reboot` 重启。
+
+### 3.2 点亮诊断（换屏/不显示时）
+
+```bash
+cd firmware/tft_bringup
+~/.venvs/pio/bin/pio run -t upload
+```
+
+看屏幕出现哪一轮：红（ILI9488 inv0）/绿（ILI9488 inv1）/蓝（ST7796 inv0）/黄（ST7796 inv1），据此改 `deskcast_device/src/main.cpp` 的 `LGFX` 类。接线问题排查见 [wiring.md](wiring.md)（RESET→TX2、DC→RX2、SDI→D23、SDO→D19 最容易错）。
+
+### 3.3 固件更新流程（日常）
+
+1. 修改 `deskcast_device/src/main.cpp`（或 `platformio.ini` 依赖）。
+2. `pio run` 看 Flash 占比（**不要超过 100%**；当前 68.2%，空间不够先看 §2.4）。
+3. `pio run -t upload`。
+4. 串口/主机日志确认：`WiFi OK` → `WS connected` → `keyframe` → 画面更新；发一条通知确认浮层。
+5. 同步更新 `docs/implementation.md` 和协议章节（若改了协议）。
+
+**协议同步规则**：`tiles.py build_msg` ↔ `main.cpp handleTiles` 是一对；JSON 消息（`notify`/`refresh_rect`/`notify_ack` 等）两边都要加分支；字段变更写进 `docs/implementation.md §5`。
+
+---
+
+## 4. 主机端：运行、调试、加功能
+
+### 4.1 启动 / 停止（Linux 主机）
+
+```bash
+cd host
+fuser -k -n tcp 8098 2>/dev/null || true                 # 停旧进程
+nohup .venv/bin/python -m deskcast_host --host 0.0.0.0 --port 8098 --fps 10 > agent.log 2>&1 &
+tail -f agent.log
+```
+
+- 真实桌面 Linux：直接运行即可（使用当前桌面 `DISPLAY`，默认起托盘图标：打开 Web 控制台 / 退出）。
+- 无桌面 Linux（服务器/CI）：加 `--no-tray`（不开托盘），需要抓屏时先起虚拟显示并在命令前加 `DISPLAY`，例如 `Xvfb :99 -screen 0 1440x900x24 +extension GLX +render -noreset >/dev/null 2>&1 &`，然后 `DISPLAY=:99 ... --no-tray`。
+- 典型后台启动：`nohup .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098 --fps 10 > agent.log 2>&1 &`
+- 浏览器（同局域网手机/电脑）：`http://<主机IP>:8098/`。
+- 设备固件会自动重连（3s 间隔）；主机重启后设备约 3–5 秒重连并发 keyframe。
+
+### 4.2 测试画面 vs 区域抓屏
+
+```bash
+# 切回测试画面
+curl -s -X POST http://127.0.0.1:8098/api/source -H 'Content-Type: application/json' -d '{"mode":"pattern"}'
+
+# Xvfb 上开测试窗口，然后投它的 480×320 区域（窗口在 80,80）
+DISPLAY=:99 .venv/bin/python tools/test_window.py &
+curl -s -X POST http://127.0.0.1:8098/api/source -H 'Content-Type: application/json' \
+  -d '{"mode":"region","monitor":1,"left":80,"top":80,"width":480,"height":320,"fps":10}'
+curl -s -o /tmp/preview.jpg http://127.0.0.1:8098/api/preview   # 看当前输出
+```
+
+Web 控制台里：选显示器 → 截图 → 鼠标拖拽框选 → 点「应用投屏」，等价于上面 curl。
+
+按窗口投屏（Web 控制台里选窗口下拉，或 curl）：
+
+```bash
+curl -s http://127.0.0.1:8098/api/windows                       # 列出可见窗口（X11 需 DISPLAY/xdotool）
+curl -s -X POST http://127.0.0.1:8098/api/source -H 'Content-Type: application/json' \
+  -d '{"mode":"window","window_id":"<id>","title":"<标题>","fps":10}'
+```
+
+### 4.3 发通知与 OTA
+
+```bash
+.venv/bin/python -m deskcast_host notify "构建完成" "耗时 42s" --priority normal --sound ding
+# 或
+curl -s -X POST http://127.0.0.1:8098/api/notify -H 'Content-Type: application/json' \
+  -d '{"app":"DeskCast","title":"测试通知","body":"中文正文","priority":"high","ttl":4000}'
+```
+
+设备端浮层显示后回 `notify_ack shown`；超时/BOOT 关闭回 `timeout/dismissed` 并发 `refresh_rect (0,0,480,96)`，主机自动补发 180 块瓦片。
+
+Linux 桌面通知监听：启动时加 `--notify-listen`（依赖 `dbus-monitor` 与会话总线；无会话总线时自动跳过）。
+
+OTA 升级：
+
+```bash
+# 编译出固件 .bin 后，通过 Web 控制台的「固件 OTA」上传，或：
+curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octet-stream' \
+  --data-binary @firmware/deskcast_device/.pio/build/esp32dev/firmware.bin
+```
+
+设备串口会打印 `[OTA] start/received/upload ok, restarting`，重启后 hello 的 `fw` 变为新版本。**注意**：USB `pio run -t upload` 写入 app0（ota_0），而 OTA 会切到另一个 app 分区；如果之后 USB 烧录后设备仍启动旧固件，先 `esptool.py --port /dev/ttyUSB0 erase_flash` 再烧（或擦除 otadata 0xe000 段）。
+
+### 4.4 修改/扩展代码
+
+- **加一个新 API**：`server.py` 加路由 → `web/index.html` 里 `api()` 调用 → 浏览器强刷。
+- **加一个抓屏源**：`sources.py` 实现 `grab()`/`close()` → `Agent.set_source()` 加分支 → `server.py /api/source` 放行 → Web 控制台加选项。Windows WGC（pywgc）与 X11 窗口列表就是按这个方式接进来。
+- **改测试画面**：`pattern.py::make_pattern_frame()`，无需重编译；重启 host 进程即可。
+- **改主机端后**：重启 host 进程（`fuser -k -n tcp 8098` 再按 §4.1 启动）→ 浏览器强刷。目前无自动化测试，手动回归 §4.2–§4.3 + 串口日志。
+
+---
+
+## 5. 测试与验证清单
+
+自动化测试：
+
+```bash
+cd host
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 11 项单测/API（当前全部通过）
+# 固件编译检查
+pio run -d firmware/deskcast_device && pio run -d firmware/tft_bringup
+```
+
+手工/端到端：
+
+1. 屏幕：`/api/source` 切 pattern → 小屏出现时钟测试画面；`/api/preview` 为 480×320 JPEG。
+2. 区域/窗口抓屏：`tools/test_window.py` 在 Xvfb（如 :99）打开后，`/api/windows` 能看到它；POST region/window → `/api/preview` 抓到窗口画面；改用带实时变化的窗口看瓦片增量（host 日志/状态里 tiles_s、bytes_s > 0）。
+3. 通知：发一条带中文的 high 优先级通知 → 屏幕顶部 96px 浮层（`DeskCast` + 标题 + 正文两行）；4s 后自动消失、画面恢复（主机日志 `refresh_rect ... -> 180 块`）；再发一条按 BOOT 立即关闭。
+4. 稳定性/异常：拔掉主机端（`fuser -k -n tcp 8098`）再启动 → 设备 3–5s 重连；重启 ESP32 → 自动连 WiFi + WS。
+5. 串口关键日志：`[DEV] WiFi OK ip=...`、`[DEV] WS connected hello=...`、`[DEV] toast shown: app=... title=...`、`[DEV] toast dismissed (timeout|dismissed)`。
+6. 配网：长按 BOOT 2.5s（或串口 `portal`）→ 手机连 `DeskCast-XXXX` → `192.168.4.1` 选 WiFi/填主机 → 保存 → 串口 `[PORTAL] WiFi OK` → `[PORTAL] AP closed` → `WS connected`。
+7. OTA：`POST /api/ota` 上传新版本 .bin → 串口 `[OTA] upload ok, restarting` → 重连后 hello 的 `fw` 为新版本。
+8. 单文件：`scripts/build_linux.sh` → `dist/deskcast-host --no-tray --port 8099` → `/api/status` 可访问。
+
+---
+
+## 6. 发布流程（公开 GitHub 仓库）
+
+当前仓库尚未初始化 git / 发布（截至 2027-01-01）。公开仓库只放代码、需求/实现/开发/接线文档；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份（`.gitignore` 已配置）。
+
+### 6.1 首次发布
+
+```bash
+git init
+git status                                # 确认没有 secrets.h / .venv / .pio / *.log / 私有笔记
+git add .
+git commit -m "feat: DeskCast initial public release (firmware + host + docs)"
+gh repo create shixiuhai/DeskCast --public --source=. --remote=origin --push   # 按需改名
+```
+
+（如用其他远端：`git remote add origin git@github.com:<user>/DeskCast.git && git push -u origin main`。）
+
+### 6.2 版本号与发布检查
+
+- 主机端版本：`host/deskcast_host/__init__.py` 的 `__version__`；固件在 `main.cpp` hello 的 `"fw":"deskcast-dev"` 字符串里（后续统一为 `vX.Y.Z`）。
+- 检查清单：
+  1. `docs/implementation.md` 的「需求→实现对照」和「当前状态」是最新的；
+  2. 协议变化已写进 §5，`tiles.py` 与 `main.cpp` 一致；
+  3. 固件 `pio run` 通过且 Flash 没溢出；
+  4. 手工回归 §5 全部通过；
+  5. `git grep -nE "WIFI_PASS|password|secret"` 不包含真实凭据；
+  6. 仓库根有 `LICENSE`（MIT）；README 写明授权协议；
+  7. 提交信息 + tag（如 `v0.2.0`）→ `git push && git push --tags`。
+- 固件产物：`firmware/deskcast_device/.pio/build/esp32dev/firmware.bin` 可附到 GitHub Release；**从源码烧录仍以 `pio run -t upload` 为准**（含 bootloader/分区表）；仅刷 `firmware.bin` 适合分区不变时升级 app。
+
+### 6.3 打包发布（单文件托盘可执行）
+
+- Linux：`cd host && scripts/build_linux.sh` → `dist/deskcast-host`（PyInstaller onefile，带 `deskcast_host/web`；需在打包机器上装好 `requirements-dev.txt`）。
+- Windows：在 Windows 上 `cd host` → `scripts\build_windows.ps1`（或 GitHub Actions 的 `build-and-test` 工作流自动产出 artifact：`deskcast-host-windows` / `deskcast-host-linux` / `deskcast-device-firmware`）。
+- 发布时把产物附到 GitHub Release；版本号同步 `host/deskcast_host/__init__.py` 与固件 `FW_VERSION`，更新 `CHANGELOG.md`。
+
+---
+
+## 7. 常见故障排查
+
+| 现象 | 原因/处理 |
+|---|---|
+| `pio run -t upload` 报串口占用 | 用 `fuser -v /dev/ttyUSB0` 查占用进程并停掉（扫描串口的其他小屏管理服务是常见原因） |
+| 找不到串口 | `lsusb` 应有 `10c4:ea60 CP210x`；换数据线/口；`ls /dev/ttyUSB*`；权限（root 或 dialout） |
+| PlatformIO 下载巨大/断流 | 当前固定 `espressif32@6.13.0`。不要用 9.x（拉 RISC-V 和 xtensa 两套 >1GB 工具链，本机实测容易 ConnectionReset） |
+| 编译固件报 Flash 超限 | 已启用 1.875MB app 分区（当前 68.2%）；不够时精简字体/代码或调大分区（§2.4） |
+| 屏幕只有背光无画面 | 按 [wiring.md](wiring.md) 逐针核对接线（RESET→TX2、DC→RX2、SDI→D23、SDO→D19）；用 `firmware/tft_bringup` 轮换确认面板配置 |
+| 设备不连主机 | 确认 `secrets.h` 的 SSID 是 2.4G、HOST_IP 是主机 LAN IP、同一子网；主机端 8098 监听 `ss -ltnp | grep 8098`；串口看 `WiFi OK ip=` |
+| WS 刚连上 ~3s 就断 | 不要启用 Links2004 的 `ws.enableHeartbeat()`（已知坑，已移除）；由主机端 ping_interval 负责心跳 |
+| 设备一直连不上 WiFi / 换网络 | 长按 BOOT 2.5s 进配网；手机连 `DeskCast-xxxx`，浏览器打开 `http://192.168.4.1`（扫描结果异步加载，等几秒）；保存后 15s 内没连上会提示超时，可重试 |
+| `/api/monitors` 或 `/api/screenshot` 报错 | 当前进程没有 `DISPLAY`（无桌面环境需先起 Xvfb 并设置 `DISPLAY`）；headless 时不抓屏，pattern 仍可用 |
+| Web 控制台打不开 | 用主机 LAN IP:8098（不是 127.0.0.1）；防火墙放行 TCP 8098；确认进程在跑 `tail agent.log` |
+| 通知不弹/中文乱码 | 串口应出现 `[DEV] toast shown`；确认发的是 `{"type":"notify",...}` JSON 且 `title` 非空；中文字体是 `efontCN_16`（GB2312 常用字） |
+| 状态里 device 数量 >1 | 新版会在同 IP 重连时自动清理旧会话；若仍有残留等心跳超时或重启主机端 |
+| 托盘在无桌面/服务器上不停报 "Failed to dock icon" | 没有系统托盘管理器；用 `--no-tray` 启动 |
+| 窗口列表为空 | Linux 需 `DISPLAY` 和 `xdotool`；Windows 需 `pywin32`（`pip install pywin32`）；Wayland 暂不支持 |
+| OTA 上传超时/失败 | 确认主机能访问设备 `http://<设备IP>/`（同一局域网、无客户端隔离）；`/api/status` 里设备 IP 正确；上传的是 `firmware.bin` |
+| USB 重烧后仍是旧固件 | OTA 切换了启动分区；先 `esptool.py --port /dev/ttyUSB0 erase_flash` 再 `pio run -t upload` |
+| 设备成功 OTA 后串口/主机显示旧版本 | 等待 3–5s 重连，hello 里 `fw` 应为新版本 |
+| 区域抓屏数字跳得奇怪/很慢 | 检查抓的区域是不是全屏动画；全屏变化需要发 600 块/帧，WiFi 带宽有限，属预期 |
+
+---
+
+## 8. 交接清单（接手时先看）
+
+- **硬件**：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI 屏 + 喇叭模块（未接）；接线按 [wiring.md](wiring.md)（已实测点亮）。
+- **项目位置**：仓库根目录；WiFi/主机配置 `firmware/deskcast_device/include/secrets.h`（0600，不入库）。
+- **运行的服务**：主机端 `python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面环境另起 `Xvfb`（例 `:99`）。
+- **设备**：ESP32 上电自动连 WiFi + WS；设备 IP 由路由器 DHCP 分配（串口日志 `WiFi OK ip=...` 可看）。
+- **重启后恢复**：按 §4.1 起主机端（无桌面则先起 Xvfb）；ESP32 上电自动重连；浏览器打开 `http://<主机IP>:8098/`。
+- **配网方式**：长按 BOOT 2.5s → 手机连 `DeskCast-xxxx` → 打开 `http://192.168.4.1` 配置 WiFi + 主机地址。
+- **主机端运行**：`cd host && .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098`（桌面默认托盘）。
+- **测试**：`cd host && .venv/bin/python -m pytest -q tests/test_deskcast.py`（11 项）；CI workflow `.github/workflows/ci.yml`。
+- **已做/未做清单**：见 [implementation.md](implementation.md) §4 与 §8；后续项见 §9（喇叭/触摸硬件、Windows 实机联调、WGC/Wayland、token、发现、多设备 UI）。

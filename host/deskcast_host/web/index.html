@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeskCast 控制台</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#121a2c; --panel2:#0f1626; --border:#22314f;
+    --text:#e6edf7; --muted:#8aa0bf; --accent:#4cc2ff; --ok:#3ddc97; --warn:#ffb454; --err:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--border);background:#0d1424;position:sticky;top:0;z-index:5}
+  .brand{font-size:18px;font-weight:700;letter-spacing:.5px}
+  .brand span{font-size:12px;font-weight:400;color:var(--muted);margin-left:6px}
+  .statusbar{display:flex;flex-wrap:wrap;gap:6px}
+  .pill{padding:2px 9px;border:1px solid var(--border);border-radius:999px;font-size:12px;color:var(--muted);background:#0d1526}
+  .pill.ok{color:var(--ok);border-color:#1f5a43}
+  .pill.warn{color:var(--warn);border-color:#5c4520}
+  .pill.err{color:var(--err);border-color:#5c2727}
+  main{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;padding:14px 18px 24px;max-width:1400px;margin:0 auto}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+  .panel.wide{grid-column:1/-1}
+  h2{font-size:15px;margin:0 0 10px}
+  h3{font-size:13px;margin:14px 0 6px;color:var(--muted);font-weight:600}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0}
+  label{font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center}
+  input,select,textarea,button{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:7px;padding:6px 8px;outline:none}
+  input[type=radio]{padding:0;accent-color:var(--accent)}
+  input[type=number]{width:100%}
+  textarea{width:100%;resize:vertical}
+  button{cursor:pointer;background:#17335a;border-color:#2a558f;color:#dcecff;padding:7px 12px}
+  button:hover{background:#1d4274}
+  button.secondary{background:#182234;border-color:#2c3d5c;color:var(--muted)}
+  .form{display:flex;flex-direction:column;gap:8px}
+  #shot-wrap{position:relative;width:100%;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:#070b15;min-height:60px;user-select:none}
+  #shot{display:block;width:100%;height:auto;cursor:crosshair}
+  #sel{position:absolute;border:2px dashed var(--accent);background:rgba(76,194,255,.16);display:none;pointer-events:none}
+  #shot-hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;padding:10px;text-align:center;background:rgba(7,11,21,.65)}
+  .preview-row{display:grid;grid-template-columns:auto 1fr;gap:12px;margin-top:10px;align-items:start}
+  #preview{width:240px;border:1px solid var(--border);border-radius:8px;display:block;margin-top:4px}
+  .devbox pre{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:11px;color:#a9c3e0;margin:4px 0 0;max-height:190px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+  .muted{color:var(--muted);font-size:12px}
+  #src-state{margin-top:6px;font-size:12px;color:var(--muted)}
+  .list{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto}
+  .list li{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:7px 9px;font-size:13px}
+  .tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:#1c2a44;color:var(--accent);margin-right:4px}
+  .tag.high{background:#4a211c;color:#ff9c8c}
+  .logs{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;height:190px;overflow:auto;font-size:12px;color:#a9c3e0;margin:0;white-space:pre-wrap}
+  @media (max-width:900px){ main{grid-template-columns:1fr} .preview-row{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">DeskCast <span>桌面投屏 · 控制台</span></div>
+  <div class="statusbar">
+    <span id="pill-device" class="pill">设备：-</span>
+    <span id="pill-ip" class="pill">IP：-</span>
+    <span id="pill-rssi" class="pill">RSSI：-</span>
+    <span id="pill-heap" class="pill">Heap：-</span>
+    <span id="pill-fps" class="pill">-</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>窗口 / 区域投屏</h2>
+    <div class="row">
+      <label><input type="radio" name="mode" value="pattern" checked> 测试画面</label>
+      <label><input type="radio" name="mode" value="region"> 屏幕区域</label>
+      <label style="margin-left:auto">显示器 <select id="monitor"></select></label>
+    </div>
+    <div class="row">
+      <label style="flex:1">窗口 <select id="window" style="flex:1;min-width:160px"></select></label>
+      <button id="btn-window">投此窗口</button>
+      <button id="btn-win-refresh" class="secondary">刷新</button>
+    </div>
+
+    <div id="shot-wrap">
+      <img id="shot" alt="桌面截图">
+      <div id="sel"></div>
+      <div id="shot-hint">在截图上拖拽框选要投到 480×320 的区域</div>
+    </div>
+
+    <div class="grid4">
+      <label>X <input id="rx" type="number" value="0"></label>
+      <label>Y <input id="ry" type="number" value="0"></label>
+      <label>W <input id="rw" type="number" value="480"></label>
+      <label>H <input id="rh" type="number" value="320"></label>
+    </div>
+    <div class="row">
+      <label>FPS <input id="fps" type="number" value="10" min="1" max="30" style="width:64px"></label>
+      <button id="btn-apply">应用投屏</button>
+      <button id="btn-pattern" class="secondary">切回测试画面</button>
+      <span id="src-state" class="muted"></span>
+    </div>
+
+    <div class="preview-row">
+      <div>
+        <div class="muted">小屏当前输出（480×320）</div>
+        <img id="preview" alt="preview">
+      </div>
+      <div class="devbox">
+        <div class="muted">设备 / 源状态</div>
+        <pre id="devjson">-</pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>通知</h2>
+    <div class="form">
+      <input id="n-app" placeholder="应用名（可选）" value="DeskCast">
+      <input id="n-title" placeholder="标题（必填）">
+      <textarea id="n-body" rows="2" placeholder="正文（可选）"></textarea>
+      <div class="row">
+        <select id="n-priority">
+          <option value="normal">普通</option>
+          <option value="high">高优先级</option>
+        </select>
+        <select id="n-sound">
+          <option value="ding">ding</option>
+          <option value="alert">alert</option>
+          <option value="none">静音</option>
+        </select>
+        <button id="btn-notify">发送通知</button>
+      </div>
+    </div>
+    <h3>历史</h3>
+    <ul id="notif-list" class="list"></ul>
+  </section>
+
+  <section class="panel wide">
+    <h2>固件 OTA</h2>
+    <div class="row">
+      <input id="ota-file" type="file" accept=".bin">
+      <button id="btn-ota">上传并升级</button>
+      <span id="ota-msg" class="muted"></span>
+    </div>
+  </section>
+
+  <section class="panel wide">
+    <h2>日志</h2>
+    <pre id="logs" class="logs"></pre>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let monitors = [];
+let windows = [];
+let curMon = null;
+let userPickedMode = false;
+let drag = { active: false, x0: 0, y0: 0, rect: null };
+let selPx = { x: 0, y: 0, w: 0, h: 0 };
+let previewObjUrl = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    let t = await r.text();
+    throw new Error(t.slice(0, 200));
+  }
+  return r.json();
+}
+function pill(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'pill' + (cls ? ' ' + cls : '');
+}
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+async function refreshStatus() {
+  try {
+    const s = await api('/api/status');
+    const d = s.devices[0];
+    if (d) {
+      pill('pill-device', '设备 在线', 'ok');
+      pill('pill-ip', 'IP ' + (d.ip || '-'));
+      pill('pill-rssi', 'RSSI ' + (d.rssi != null ? d.rssi : '-'));
+      pill('pill-heap', 'Heap ' + (d.heap != null ? Math.round(d.heap / 1024) + 'K' : '-'));
+      pill('pill-fps', `${d.fps || 0} 帧/s · ${d.tiles_s || 0} 块/s · ${Math.round((d.bytes_s || 0) / 1024)} KB/s`);
+      $('devjson').textContent = JSON.stringify({ device: d, source: s.source }, null, 2);
+    } else {
+      pill('pill-device', '设备 离线', 'warn');
+      pill('pill-ip', 'IP：-');
+      pill('pill-rssi', 'RSSI：-');
+      pill('pill-heap', 'Heap：-');
+      pill('pill-fps', '- 帧/s');
+      $('devjson').textContent = JSON.stringify({ source: s.source }, null, 2);
+    }
+    let srcText = '测试画面';
+    if (s.source.mode === 'region') {
+      srcText = `区域 ${s.source.region.width}×${s.source.region.height} @ (${s.source.region.left},${s.source.region.top})`;
+    } else if (s.source.mode === 'window') {
+      srcText = `窗口「${(s.source.window && (s.source.window.title || s.source.window.id)) || '?'}」`;
+    }
+    $('src-state').textContent = '当前：' + srcText
+      + ` · ${s.source.fps}fps` + (s.source.error ? ` · 错误：${s.source.error}` : '');
+    if (!userPickedMode) {
+      const el = document.querySelector(`input[name=mode][value="${s.source.mode}"]`);
+      if (el) el.checked = true;
+    }
+    renderNotifs(s.notifications || []);
+  } catch (e) {
+    pill('pill-device', '服务未连接', 'err');
+  }
+}
+
+function renderNotifs(list) {
+  const ul = $('notif-list');
+  ul.innerHTML = '';
+  for (const n of list.slice().reverse()) {
+    const li = document.createElement('li');
+    const t = new Date(n.ts * 1000).toLocaleTimeString();
+    const tag = document.createElement('span');
+    tag.className = 'tag' + (n.priority === 'high' ? ' high' : '');
+    tag.textContent = n.priority === 'high' ? '高' : '普';
+    const b = document.createElement('b');
+    b.textContent = n.title;
+    const tm = document.createElement('span');
+    tm.className = 'muted';
+    tm.textContent = ' ' + t;
+    const body = document.createElement('div');
+    body.className = 'muted';
+    body.textContent = (n.app ? `[${n.app}] ` : '') + (n.body || '');
+    li.append(tag, b, tm, body);
+    ul.appendChild(li);
+  }
+}
+
+async function refreshLogs() {
+  try {
+    const r = await api('/api/logs');
+    const pre = $('logs');
+    pre.textContent = r.logs.map(l => `[${l.ts}] ${l.msg}`).join('\n');
+    pre.scrollTop = pre.scrollHeight;
+  } catch (e) {}
+}
+
+async function refreshPreview() {
+  try {
+    const r = await fetch('/api/preview?t=' + Date.now());
+    if (!r.ok) return;
+    const blob = await r.blob();
+    if (previewObjUrl) URL.revokeObjectURL(previewObjUrl);
+    previewObjUrl = URL.createObjectURL(blob);
+    $('preview').src = previewObjUrl;
+  } catch (e) {}
+}
+
+/* ---------------- monitors / screenshot / region selection ---------------- */
+async function loadMonitors() {
+  try {
+    const r = await api('/api/monitors');
+    monitors = r.monitors || [];
+    const sel = $('monitor');
+    sel.innerHTML = '';
+    if (!monitors.length) {
+      $('shot-hint').style.display = 'flex';
+      $('shot-hint').textContent = '截屏不可用：' + (r.error || '没有可用显示器');
+      return;
+    }
+    for (const m of monitors) {
+      const o = document.createElement('option');
+      o.value = String(m.index);
+      o.textContent = `${m.name} ${m.width}×${m.height}`;
+      sel.appendChild(o);
+    }
+    curMon = monitors[0];
+    sel.value = String(curMon.index);
+    loadShot();
+  } catch (e) {
+    $('shot-hint').textContent = '枚举显示器失败：' + e.message;
+  }
+}
+
+function loadShot() {
+  if (!curMon) return;
+  $('shot').src = `/api/screenshot?monitor=${curMon.index}&t=${Date.now()}`;
+}
+
+async function loadWindows() {
+  try {
+    const r = await api('/api/windows');
+    windows = r.windows || [];
+    const sel = $('window');
+    const keep = sel.value;
+    sel.innerHTML = '';
+    if (!windows.length) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = '没有可选窗口' + (r.error ? '（' + r.error + '）' : '');
+      sel.appendChild(o);
+      return;
+    }
+    for (const w of windows) {
+      const o = document.createElement('option');
+      o.value = w.id;
+      o.textContent = `${w.title}  (${w.width}×${w.height} @ ${w.x},${w.y})`;
+      if (w.id === keep) o.selected = true;
+      sel.appendChild(o);
+    }
+  } catch (e) {
+    $('window').innerHTML = '<option value="">窗口枚举失败</option>';
+  }
+}
+
+function setSelBox(x, y, w, h) {
+  selPx = { x, y, w, h };
+  const el = $('sel');
+  el.style.display = 'block';
+  el.style.left = x + 'px';
+  el.style.top = y + 'px';
+  el.style.width = w + 'px';
+  el.style.height = h + 'px';
+}
+
+function syncSelFromInputs() {
+  if (!curMon) return;
+  const img = $('shot');
+  if (!img.naturalWidth) return;
+  const rect = img.getBoundingClientRect();
+  const rx = +$('rx').value, ry = +$('ry').value, rw = +$('rw').value, rh = +$('rh').value;
+  if (!(rw > 0 && rh > 0)) { $('sel').style.display = 'none'; return; }
+  const s = rect.width / curMon.width;
+  const x = (rx - curMon.left) * s, y = (ry - curMon.top) * s, w = rw * s, h = rh * s;
+  if (x >= -1 && y >= -1 && x + w <= rect.width + 1 && y + h <= rect.height + 1) setSelBox(x, y, w, h);
+  else $('sel').style.display = 'none';
+}
+
+const shotEl = $('shot');
+shotEl.addEventListener('load', () => {
+  $('shot-hint').style.display = 'none';
+  syncSelFromInputs();
+});
+shotEl.addEventListener('error', () => {
+  $('shot-hint').style.display = 'flex';
+  $('shot-hint').textContent = '截屏失败（可能是 headless 或 DISPLAY 未设置）';
+});
+$('monitor').addEventListener('change', (e) => {
+  curMon = monitors.find(m => String(m.index) === e.target.value) || null;
+  $('sel').style.display = 'none';
+  loadShot();
+});
+shotEl.addEventListener('mousedown', (e) => {
+  if (!curMon) return;
+  const rect = shotEl.getBoundingClientRect();
+  const x = clamp(e.clientX - rect.left, 0, rect.width);
+  const y = clamp(e.clientY - rect.top, 0, rect.height);
+  drag = { active: true, x0: x, y0: y, rect };
+  setSelBox(x, y, 0, 0);
+  e.preventDefault();
+});
+window.addEventListener('mousemove', (e) => {
+  if (!drag.active) return;
+  const x = clamp(e.clientX - drag.rect.left, 0, drag.rect.width);
+  const y = clamp(e.clientY - drag.rect.top, 0, drag.rect.height);
+  setSelBox(Math.min(drag.x0, x), Math.min(drag.y0, y), Math.abs(x - drag.x0), Math.abs(y - drag.y0));
+});
+window.addEventListener('mouseup', () => {
+  if (!drag.active) return;
+  drag.active = false;
+  if (selPx.w < 5 || selPx.h < 5 || !curMon) return;
+  const rect = drag.rect;
+  const sx = curMon.width / rect.width, sy = curMon.height / rect.height;
+  $('rx').value = Math.round(curMon.left + selPx.x * sx);
+  $('ry').value = Math.round(curMon.top + selPx.y * sy);
+  $('rw').value = Math.round(selPx.w * sx);
+  $('rh').value = Math.round(selPx.h * sy);
+  const radio = document.querySelector('input[name=mode][value="region"]');
+  radio.checked = true;
+  userPickedMode = true;
+});
+
+/* ------------------------------- source apply ------------------------------ */
+async function postSource(mode) {
+  const fps = parseInt($('fps').value || '10', 10);
+  const body = { mode, fps };
+  if (mode === 'region') {
+    if (!curMon) { alert('没有可用的显示器（headless？）'); return; }
+    body.monitor = curMon.index;
+    body.left = parseInt($('rx').value, 10) || 0;
+    body.top = parseInt($('ry').value, 10) || 0;
+    body.width = parseInt($('rw').value, 10) || 480;
+    body.height = parseInt($('rh').value, 10) || 320;
+  } else if (mode === 'window') {
+    const wid = $('window').value;
+    if (!wid) { alert('请先选择一个窗口'); return; }
+    const w = windows.find(x => x.id === wid);
+    body.window_id = wid;
+    body.title = w ? w.title : '';
+  }
+  try {
+    await api('/api/source', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    await refreshStatus();
+    await refreshLogs();
+  } catch (e) {
+    alert('切换失败：' + e.message);
+  }
+}
+
+$('btn-apply').addEventListener('click', () => {
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  postSource(mode);
+});
+$('btn-pattern').addEventListener('click', () => {
+  document.querySelector('input[name=mode][value="pattern"]').checked = true;
+  postSource('pattern');
+});
+$('btn-window').addEventListener('click', () => postSource('window'));
+$('btn-win-refresh').addEventListener('click', loadWindows);
+document.querySelectorAll('input[name=mode]').forEach(el => el.addEventListener('change', () => { userPickedMode = true; }));
+['rx', 'ry', 'rw', 'rh'].forEach(id => $(id).addEventListener('change', () => {
+  const radio = document.querySelector('input[name=mode][value="region"]');
+  radio.checked = true;
+  syncSelFromInputs();
+}));
+
+/* ------------------------------- notifications ----------------------------- */
+$('btn-notify').addEventListener('click', async () => {
+  const title = $('n-title').value.trim();
+  if (!title) { alert('请填写标题'); return; }
+  const body = {
+    app: $('n-app').value.trim() || 'DeskCast',
+    title,
+    body: $('n-body').value,
+    priority: $('n-priority').value,
+    sound: $('n-sound').value,
+  };
+  try {
+    await api('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    $('n-title').value = '';
+    $('n-body').value = '';
+    await refreshStatus();
+  } catch (e) {
+    alert('发送失败：' + e.message);
+  }
+});
+
+/* ----------------------------------- OTA ----------------------------------- */
+$('btn-ota').addEventListener('click', async () => {
+  const f = $('ota-file').files[0];
+  if (!f) { alert('请选择固件 .bin 文件'); return; }
+  if (!confirm(`确认上传固件 ${f.name}（${Math.round(f.size / 1024)} KB）并让设备升级重启？`)) return;
+  $('ota-msg').textContent = '上传中…';
+  try {
+    const buf = await f.arrayBuffer();
+    const r = await fetch('/api/ota', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: buf,
+    });
+    const d = await r.json();
+    $('ota-msg').textContent = d.ok ? '升级成功，设备正在重启…' : ('升级失败：' + (d.response || d.detail || r.status));
+  } catch (e) {
+    $('ota-msg').textContent = '升级失败：' + e;
+  }
+});
+
+/* ---------------------------------- boot ----------------------------------- */
+loadMonitors();
+loadWindows();
+refreshStatus();
+refreshLogs();
+refreshPreview();
+setInterval(refreshStatus, 1000);
+setInterval(refreshPreview, 1000);
+setInterval(refreshLogs, 2000);
+setInterval(loadWindows, 6000);
+</script>
+</body>
+</html>

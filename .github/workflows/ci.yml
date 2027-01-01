@@ -1,0 +1,81 @@
+name: build-and-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    name: firmware build (ESP32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('firmware/*/platformio.ini') }}
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Build deskcast_device
+        run: pio run -d firmware/deskcast_device
+      - name: Build tft_bringup
+        run: pio run -d firmware/tft_bringup
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskcast-device-firmware
+          path: firmware/deskcast_device/.pio/build/esp32dev/firmware.bin
+
+  host-test:
+    name: host tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xdotool
+          pip install -r host/requirements.txt -r host/requirements-dev.txt
+      - name: Run pytest
+        run: python -m pytest -q host/tests
+
+  host-build:
+    name: host binary (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            sep: ':'
+            artifact: deskcast-host-linux
+          - os: windows-latest
+            sep: ';'
+            artifact: deskcast-host-windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r host/requirements-dev.txt pyinstaller
+        shell: bash
+      - name: Build single-file executable
+        working-directory: host
+        shell: bash
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile \
+            --name deskcast-host \
+            --add-data "deskcast_host/web${{ matrix.sep }}deskcast_host/web" \
+            deskcast_main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: host/dist/deskcast-host*

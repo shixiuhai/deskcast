@@ -1,0 +1,141 @@
+"""FastAPI app for DeskCast: REST API + device WebSocket + Web console."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+from deskcast_host.agent import Agent
+from deskcast_host.dbus_notify import DbusNotificationListener
+from deskcast_host.sources import SourceError, list_monitors, list_windows, screenshot_png
+
+WEB_DIR = Path(__file__).parent / "web"
+
+
+def create_app(agent: Agent) -> FastAPI:
+    app = FastAPI(title="DeskCast", version="0.1.0")
+
+    @app.on_event("startup")
+    async def _startup() -> None:  # pragma: no cover - framework hook
+        loop = asyncio.get_running_loop()
+        agent.start(loop)
+        if agent.enable_dbus_notify:
+            listener = DbusNotificationListener(agent, loop)
+            listener.start()
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> str:
+        return (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    @app.websocket("/ws/device")
+    async def ws_device(ws: WebSocket) -> None:
+        await ws.accept()
+        await agent.handle_device(ws)
+
+    @app.get("/api/status")
+    async def api_status() -> dict:
+        return agent.status()
+
+    @app.get("/api/monitors")
+    async def api_monitors() -> dict:
+        try:
+            return {"monitors": list_monitors(), "error": None}
+        except SourceError as e:
+            return {"monitors": [], "error": str(e)}
+
+    @app.get("/api/windows")
+    async def api_windows() -> dict:
+        try:
+            return {"windows": list_windows(), "error": None}
+        except SourceError as e:
+            return {"windows": [], "error": str(e)}
+
+    @app.get("/api/screenshot")
+    async def api_screenshot(monitor: int = 1, max_width: int = 960) -> Response:
+        try:
+            png, orig, scaled = screenshot_png(monitor, max_width)
+        except SourceError as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Orig-Width": str(orig[0]),
+                "X-Orig-Height": str(orig[1]),
+                "X-Scaled-Width": str(scaled[0]),
+                "X-Scaled-Height": str(scaled[1]),
+            },
+        )
+
+    @app.get("/api/preview")
+    async def api_preview() -> Response:
+        jpeg = agent.preview_jpeg()
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="no frame yet")
+        return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/source")
+    async def api_source(request: Request) -> dict:
+        data = await request.json()
+        mode = data.get("mode")
+        if mode not in ("pattern", "region", "window"):
+            raise HTTPException(status_code=400, detail="mode must be 'pattern', 'region' or 'window'")
+        if data.get("fps") is not None:
+            agent.set_fps(int(data["fps"]))
+        try:
+            status = agent.set_source(
+                mode,
+                monitor=data.get("monitor"),
+                left=data.get("left"),
+                top=data.get("top"),
+                width=data.get("width"),
+                height=data.get("height"),
+                window_id=data.get("window_id"),
+                title=data.get("title"),
+            )
+        except (TypeError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True, "status": status}
+
+    @app.post("/api/notify")
+    async def api_notify(request: Request) -> dict:
+        data = await request.json()
+        title = str(data.get("title") or "").strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="title required")
+        item, delivered = await agent.send_notify(
+            title=title,
+            body=str(data.get("body") or ""),
+            app=str(data.get("app") or "DeskCast"),
+            priority=str(data.get("priority") or "normal"),
+            sound=str(data.get("sound") or "ding"),
+            ttl=int(data.get("ttl") or 8000),
+        )
+        return {"ok": True, "id": item["id"], "delivered": delivered, "notification": item}
+
+    @app.post("/api/ota")
+    async def api_ota(request: Request) -> dict:
+        """Upload a firmware image (raw body) and forward it to the device /ota."""
+        data = await request.body()
+        if not data:
+            raise HTTPException(status_code=400, detail="empty firmware")
+        if len(data) > 3 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="firmware too large")
+        try:
+            result = await agent.flash_firmware(data)
+        except (RuntimeError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": bool(result.get("ok")), **result}
+
+    @app.get("/api/notifications")
+    async def api_notifications() -> dict:
+        return {"notifications": agent.notifications[-50:]}
+
+    @app.get("/api/logs")
+    async def api_logs() -> dict:
+        return {"logs": agent.log.items[-200:]}
+
+    return app
