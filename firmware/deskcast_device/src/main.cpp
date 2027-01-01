@@ -10,10 +10,15 @@
 //     RGB565 tile deltas and draw them directly with LovyanGFX (no full
 //     framebuffer; classic ESP32 has no PSRAM).
 //   * Show `notify` JSON messages as a top overlay (Chinese via efontCN_16),
-//     dismiss on timeout / BOOT short press, then ask the host to refresh the
-//     covered 96px band (`refresh_rect`).
+//     dismiss on timeout / BOOT short press / touch tap, then ask the host to
+//     refresh the covered 96px band (`refresh_rect`).
+//   * Touch UI (v0.2.3): persistent top-right "WiFi 设置" button opens status
+//     (IP / host / WS / NTP time), WiFi scan list + on-screen keyboard to switch
+//     networks, connection progress/result screen; corner button overlay skips
+//     its 96x32 tile region while projection is running.
 //
-// Wiring: docs/wiring.md (SCK18/MOSI23/MISO19/CS4/DC16/RST17/BL32).
+// Wiring: docs/wiring.md (display SCK18/MOSI23/MISO19/CS4/DC16/RST17/BL32,
+//         touch HSPI SCLK25/MOSI26/MISO34/CS33/IRQ35).
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
@@ -23,13 +28,14 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Update.h>
+#include <time.h>
 #if __has_include("secrets.h")
 #include "secrets.h"
 #define HAVE_SECRETS_DEFAULTS 1
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.2.2"
+#define FW_VERSION "v0.2.3"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -111,7 +117,10 @@ class LGFX : public lgfx::LGFX_Device {
       cfg.pin_mosi = PIN_T_DIN;
       cfg.pin_miso = PIN_T_DO;
       cfg.pin_cs = PIN_T_CS;
-      cfg.pin_int = PIN_T_IRQ;
+      // Always poll via SPI: GPIO35 has no pull-up and T_IRQ is optional, so a
+      // floating IRQ pin would randomly block getTouchRaw(). Polling costs ~0.5ms
+      // per call and keeps touch deterministic whether T_IRQ is wired or not.
+      cfg.pin_int = -1;
       cfg.bus_shared = false;
       cfg.offset_rotation = 0;
       _touch.config(cfg);
@@ -133,6 +142,11 @@ static bool wsStarted = false;
 static unsigned long lastStatusMs = 0;
 static volatile bool requestTouchCalibration = false;
 static volatile bool requestWsReconnect = false;
+static bool touchCalibrated = false;
+
+enum UiMode : uint8_t { UI_NONE = 0, UI_STATUS, UI_WIFI_LIST, UI_WIFI_PASS, UI_WIFI_CONNECT, UI_WIFI_RESULT };
+static UiMode uiMode = UI_NONE;
+static bool uiIdleShown = false;
 
 // --- persistent config (NVS namespace "deskcast") ---
 struct Config {
@@ -214,6 +228,15 @@ static void saveConfig(const String &ssid, const String &pass, const String &hos
   strlcpy(cfg.host, host.c_str(), sizeof(cfg.host));
   cfg.port = port ? port : 8098;
   if (name.length()) strlcpy(cfg.name, name.c_str(), sizeof(cfg.name));
+}
+
+static void saveWifiConfig(const String &ssid, const String &pass) {
+  prefs.begin("deskcast", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+  strlcpy(cfg.ssid, ssid.c_str(), sizeof(cfg.ssid));
+  strlcpy(cfg.pass, pass.c_str(), sizeof(cfg.pass));
 }
 
 static void saveHostConfig(const String &host, uint16_t port) {
@@ -512,6 +535,8 @@ static void stopDeviceHttp() {
 
 static void startPortal() {
   if (portalActive) return;
+  uiMode = UI_NONE;
+  uiIdleShown = false;
   stopDeviceHttp();  // port 80 is shared with the device HTTP server
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(apSsid.c_str());
@@ -538,6 +563,7 @@ static void startPortal() {
 
 static void closePortal() {
   if (!portalActive) return;
+  uiIdleShown = false;
   dnsServer.stop();
   portalServer.stop();
   WiFi.softAPdisconnect(true);
@@ -595,6 +621,907 @@ static String takeLine(const String &text, size_t &pos, int maxW) {
     line = trial;
   }
   return line;
+}
+
+
+// ============================================================ touch UI (status / WiFi)
+// Top-right corner button is an overlay: while visible, tiles overlapping it are
+// skipped (like the toast band). While a UI screen is open all tiles are skipped
+// and a full refresh is requested after closing, so projection resumes cleanly.
+static void dismissToast(const char *action);
+
+static constexpr uint16_t uiRgb(uint8_t r, uint8_t g, uint8_t b) {
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+static const uint16_t COL_UI_BG     = uiRgb(11, 16, 32);
+static const uint16_t COL_UI_PANEL  = uiRgb(18, 26, 44);
+static const uint16_t COL_UI_PANEL2 = uiRgb(28, 40, 64);
+static const uint16_t COL_UI_BTN    = uiRgb(31, 79, 145);
+static const uint16_t COL_UI_BORDER = uiRgb(50, 76, 118);
+static const uint16_t COL_UI_TEXT   = uiRgb(230, 237, 247);
+static const uint16_t COL_UI_MUTED  = uiRgb(138, 160, 191);
+static const uint16_t COL_UI_ACCENT = uiRgb(76, 194, 255);
+static const uint16_t COL_UI_OK     = uiRgb(61, 220, 151);
+static const uint16_t COL_UI_WARN   = uiRgb(255, 180, 84);
+static const uint16_t COL_UI_ERR    = uiRgb(255, 107, 107);
+
+static const int UI_BTN_X = 384, UI_BTN_Y = 0, UI_BTN_W = 96, UI_BTN_H = 32;
+
+static const int WIFI_SCAN_MAX = 24;
+static const int WIFI_ROWS_PER_PAGE = 6;
+
+struct WifiEntry {
+  String ssid;
+  int8_t rssi;
+  uint8_t enc;
+};
+static WifiEntry wifiEntries[WIFI_SCAN_MAX];
+static int wifiEntryCount = 0;
+static int wifiListPage = 0;
+static bool wifiScanRunning = false;
+static unsigned long wifiScanStartMs = 0;
+
+static String uiSsid;
+static String uiPass;
+static bool uiPassShow = false;
+static bool uiKbForSsid = false;
+static bool uiKbShift = false;
+static bool uiKbSymbols = false;
+
+static unsigned long wifiConnStartMs = 0;
+static unsigned long uiConnLastSec = 0xFFFFFFFF;
+static bool uiResultSuccess = false;
+static String uiResultMsg;
+static unsigned long uiResultUntilMs = 0;
+static unsigned long uiResultLastSec = 0xFFFFFFFF;
+static unsigned long uiIdleSecond = 0xFFFFFFFF;
+
+static void drawWifiList();
+static void drawKeyboard();
+static void uiDrawResult();
+static void uiDrawResultDynamic();
+static void uiDrawConnecting();
+static void uiDrawConnectingSec();
+
+static const int KB_TOP = 72;
+static const int KB_ROW_H = 39;
+static const int KB_KEY_H = 36;
+static const int CTRL_Y = 272;
+static const int CTRL_H = 38;
+
+static const char *const KB_LETTERS[5][10] = {
+  {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
+  {"a", "s", "d", "f", "g", "h", "j", "k", "l", "-"},
+  {"z", "x", "c", "v", "b", "n", "m", ".", "_", "@"},
+  {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+  {"#", "$", "%", "&", "*", "+", "=", "?", "!", "~"}
+};
+static const char *const KB_SYMBOLS[5][10] = {
+  {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+  {"!", "@", "#", "$", "%", "^", "&", "*", "(", ")"},
+  {"-", "_", "=", "+", "[", "]", "{", "}", ";", ":"},
+  {",", ".", "/", "\\", "|", "?", "~", "\"", "'", "`"},
+  {"<", ">", "$", "%", "&", "*", "+", "=", "?", "!"}
+};
+
+static bool uiHit(int tx, int ty, int x, int y, int w, int h) {
+  return tx >= x && tx < x + w && ty >= y && ty < y + h;
+}
+
+static bool uiStaUp() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0;
+}
+
+static bool uiFontReady() {
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextSize(1);
+  lcd.setTextWrap(false);
+  return true;
+}
+
+static bool uiClock(struct tm &out) {
+  time_t nowSec = time(nullptr);
+  if (nowSec < 1700000000) return false;
+  localtime_r(&nowSec, &out);
+  return true;
+}
+
+static String uiTimeText(bool withDate) {
+  struct tm tm;
+  if (!uiClock(tm)) return "NTP 同步中...";
+  char buf[32];
+  if (withDate) strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+  else strftime(buf, sizeof(buf), "%m-%d %H:%M", &tm);
+  return String(buf);
+}
+
+static void uiPopLastUtf8(String &s) {
+  while (s.length() > 0) {
+    uint8_t c = (uint8_t)s.charAt(s.length() - 1);
+    s.remove(s.length() - 1);
+    if ((c & 0xC0) != 0x80) break;
+  }
+}
+
+// Clip text to maxW pixels using the current font; appends ".." when cut.
+static String uiClip(const String &text, int maxW) {
+  String out;
+  size_t pos = 0;
+  while (pos < text.length()) {
+    size_t p0 = pos;
+    String ch = utf8Next(text, pos);
+    String trial = out + ch;
+    if (lcd.textWidth(trial.c_str()) > maxW) {
+      pos = p0;
+      break;
+    }
+    out = trial;
+  }
+  if (pos < text.length()) {
+    while (out.length() > 0 && lcd.textWidth((out + "..").c_str()) > maxW) uiPopLastUtf8(out);
+    out += "..";
+  }
+  return out;
+}
+
+// Keep the tail visible (for text fields); prefix ".." when cut.
+static String uiClipTail(const String &text, int maxW) {
+  if (lcd.textWidth(text.c_str()) <= maxW) return text;
+  const String dots = "..";
+  int maxContentW = maxW - lcd.textWidth(dots.c_str());
+  int start = 0;
+  while (start < (int)text.length()) {
+    String sub = text.substring(start);
+    if (lcd.textWidth(sub.c_str()) <= maxContentW) break;
+    size_t p = start;
+    utf8Next(text, p);
+    start = (int)p;
+  }
+  return dots + text.substring(start);
+}
+
+static void uiButton(int x, int y, int w, int h, const String &label, uint16_t bg, uint16_t fg) {
+  lcd.fillRect(x, y, w, h, bg);
+  lcd.drawRect(x, y, w, h, COL_UI_BORDER);
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextSize(1);
+  int tw = lcd.textWidth(label.c_str());
+  lcd.setTextColor(fg, bg);
+  lcd.setCursor(x + (w - tw) / 2, y + (h - 16) / 2 + 1);
+  lcd.print(label);
+}
+
+static void uiKV(int x, int y, int labelW, const String &label, const String &value,
+                 uint16_t valueColor, uint16_t bg) {
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextSize(1);
+  lcd.setTextWrap(false);
+  lcd.setTextColor(COL_UI_MUTED, bg);
+  lcd.setCursor(x, y);
+  lcd.print(label);
+  lcd.setTextColor(valueColor, bg);
+  lcd.setCursor(x + labelW, y);
+  lcd.print(uiClip(value, SCR_W - (x + labelW) - 10));
+}
+
+static bool uiCornerVisible() {
+  return uiMode == UI_NONE && !toastActive && !portalActive;
+}
+
+static void drawCornerButton() {
+  if (!uiCornerVisible()) return;
+  lcd.startWrite();
+  lcd.fillRect(UI_BTN_X, UI_BTN_Y, UI_BTN_W, UI_BTN_H, COL_UI_PANEL);
+  lcd.fillRect(UI_BTN_X, UI_BTN_Y + UI_BTN_H - 2, UI_BTN_W, 2, COL_UI_ACCENT);
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextSize(1);
+  lcd.setTextWrap(false);
+  String label = "WiFi 设置";
+  int tw = lcd.textWidth(label.c_str());
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+  lcd.setCursor(UI_BTN_X + (UI_BTN_W - tw) / 2, UI_BTN_Y + 7);
+  lcd.print(label);
+  lcd.endWrite();
+}
+
+static bool uiTileBlocked(int col, int row) {
+  if (uiMode != UI_NONE) return true;
+  int x = col * TILE, y = row * TILE;
+  if (toastActive && y < TOAST_H) return true;
+  if (uiCornerVisible() && x + TILE > UI_BTN_X && y < UI_BTN_H) return true;
+  return false;
+}
+
+// ---------------------------------------------------------------- idle screen
+static void uiDrawIdleStatus(bool full) {
+  lcd.startWrite();
+  uiFontReady();
+  if (full) {
+    lcd.fillScreen(COL_UI_BG);
+    lcd.fillRect(0, 0, SCR_W, 36, COL_UI_PANEL);
+    lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+    lcd.setCursor(12, 10);
+    lcd.print("DeskCast");
+    lcd.setCursor(13, 10);
+    lcd.print("DeskCast");
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_PANEL);
+    lcd.setCursor(92, 10);
+    lcd.print(FW_VERSION);
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+    lcd.setCursor(16, 204);
+    lcd.print("点右上角「WiFi 设置」切换网络/查看状态");
+    lcd.setCursor(16, 232);
+    lcd.print("长按 BOOT 2.5 秒可打开网页配网");
+    lcd.setCursor(16, 260);
+    lcd.print("WiFi 仅支持 2.4GHz");
+    drawCornerButton();
+  }
+  for (int i = 0; i < 4; i++) {
+    lcd.fillRect(8, 49 + i * 30, SCR_W - 16, 22, COL_UI_BG);
+  }
+  bool staUp = uiStaUp();
+  String hostLine = String(cfg.host) + ":" + String(cfg.port);
+  if (staUp) hostLine += wsConnected ? "  WS 已连接" : "  WS 连接中";
+  else hostLine += "  等待 WiFi";
+  uiKV(14, 52, 70, "时间", uiTimeText(true), COL_UI_TEXT, COL_UI_BG);
+  uiKV(14, 82, 70, "WiFi",
+       staUp ? String(cfg.ssid) + "  " + String(WiFi.RSSI()) + " dBm"
+             : String("未连接（") + cfg.ssid + "）",
+       staUp ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
+  uiKV(14, 112, 70, "IP", staUp ? WiFi.localIP().toString() : String("-"),
+       staUp ? COL_UI_ACCENT : COL_UI_MUTED, COL_UI_BG);
+  uiKV(14, 142, 70, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_MUTED, COL_UI_BG);
+  lcd.endWrite();
+}
+
+// --------------------------------------------------------------- status menu
+static void uiDrawStatusMenu() {
+  lcd.startWrite();
+  uiFontReady();
+  lcd.fillScreen(COL_UI_BG);
+  lcd.fillRect(0, 0, SCR_W, 38, COL_UI_PANEL);
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+  lcd.setCursor(14, 11);
+  lcd.print("设备状态");
+  String tm = uiTimeText(false);
+  int tw = lcd.textWidth(tm.c_str());
+  lcd.setTextColor(COL_UI_MUTED, COL_UI_PANEL);
+  lcd.setCursor(SCR_W - 14 - tw, 11);
+  lcd.print(tm);
+  bool staUp = uiStaUp();
+  String hostLine = String(cfg.host) + ":" + String(cfg.port) + "  WS " +
+                    (wsConnected ? "已连接" : (staUp ? "连接中" : "未连接"));
+  uiKV(14, 52, 70, "WiFi",
+       staUp ? String(cfg.ssid) + "  (" + String(WiFi.RSSI()) + " dBm)" : String("未连接"),
+       staUp ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
+  uiKV(14, 80, 70, "IP", staUp ? WiFi.localIP().toString() : String("-"),
+       staUp ? COL_UI_ACCENT : COL_UI_MUTED, COL_UI_BG);
+  uiKV(14, 108, 70, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_WARN, COL_UI_BG);
+  uiKV(14, 136, 70, "时间", uiTimeText(true), COL_UI_TEXT, COL_UI_BG);
+  uiKV(14, 164, 70, "固件",
+       String(FW_VERSION) + "  内存 " + String(ESP.getFreeHeap() / 1024) + "KB  触摸 " +
+       (touchCalibrated ? "已校准" : "未校准"),
+       COL_UI_TEXT, COL_UI_BG);
+  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+  lcd.setCursor(14, 194);
+  lcd.print("点下方按钮切换网络或重新校准触摸");
+  uiButton(12, 224, 224, 42, "切换 WiFi", COL_UI_BTN, COL_UI_TEXT);
+  uiButton(244, 224, 224, 42, "触摸校准", COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(12, 274, 456, 38, "关闭返回", COL_UI_PANEL2, COL_UI_TEXT);
+  lcd.endWrite();
+}
+
+// -------------------------------------------------------------- WiFi list UI
+static int wifiPages() {
+  if (wifiEntryCount <= 0) return 1;
+  return (wifiEntryCount + WIFI_ROWS_PER_PAGE - 1) / WIFI_ROWS_PER_PAGE;
+}
+
+static void uiRestoreWifiAfterScan();
+
+static void uiRestoreWifiAfterScan() {
+  if (uiMode == UI_WIFI_CONNECT || uiMode == UI_WIFI_RESULT || uiMode == UI_WIFI_PASS) return;
+  if (uiStaUp() || cfg.ssid[0] == 0) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  WiFi.begin(cfg.ssid, cfg.pass);
+  Serial.println("[UI] reconnect saved WiFi after scan");
+}
+
+// Synchronous scan while STA is disconnected: the async path is unreliable
+// on this core when the connection/WS is active (long scan + dropped link).
+// The list screen is drawn first so the user sees "正在扫描" during the ~3s.
+static void uiStartWifiScan() {
+  wifiEntryCount = 0;
+  wifiListPage = 0;
+  wifiScanRunning = true;
+  wifiScanStartMs = millis();
+  drawWifiList();
+  if (WiFi.status() == WL_CONNECTED || wsStarted || deviceHttpActive) {
+    stopDeviceHttp();
+    ws.disconnect();
+    wsConnected = false;
+    wsStarted = false;
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    unsigned long t0 = millis();
+    while (WiFi.status() == WL_CONNECTED && millis() - t0 < 200) delay(5);
+  }
+  WiFi.scanDelete();
+  Serial.println("[UI] WiFi scan started");
+  int16_t n = WiFi.scanNetworks(false, false, false, 150);
+  wifiEntryCount = 0;
+  if (n > 0) {
+    for (int i = 0; i < n; i++) {
+      String ssid = WiFi.SSID(i);
+      if (ssid.length() == 0) continue;
+      int8_t rssi = (int8_t)WiFi.RSSI(i);
+      uint8_t enc = (uint8_t)WiFi.encryptionType(i);
+      int found = -1;
+      for (int j = 0; j < wifiEntryCount; j++) {
+        if (wifiEntries[j].ssid == ssid) { found = j; break; }
+      }
+      if (found >= 0) {
+        if (rssi > wifiEntries[found].rssi) {
+          wifiEntries[found].rssi = rssi;
+          wifiEntries[found].enc = enc;
+        }
+        continue;
+      }
+      if (wifiEntryCount >= WIFI_SCAN_MAX) continue;
+      wifiEntries[wifiEntryCount].ssid = ssid;
+      wifiEntries[wifiEntryCount].rssi = rssi;
+      wifiEntries[wifiEntryCount].enc = enc;
+      wifiEntryCount++;
+    }
+    for (int i = 1; i < wifiEntryCount; i++) {
+      WifiEntry key = wifiEntries[i];
+      int j = i - 1;
+      while (j >= 0 && wifiEntries[j].rssi < key.rssi) {
+        wifiEntries[j + 1] = wifiEntries[j];
+        j--;
+      }
+      wifiEntries[j + 1] = key;
+    }
+  }
+  wifiScanRunning = false;
+  WiFi.scanDelete();
+  Serial.printf("[UI] WiFi scan done: raw=%d networks=%d (%lu ms)\n", n, wifiEntryCount,
+                (unsigned long)(millis() - wifiScanStartMs));
+  drawWifiList();
+  uiRestoreWifiAfterScan();
+}
+
+static void drawWifiList() {
+  lcd.startWrite();
+  uiFontReady();
+  lcd.fillScreen(COL_UI_BG);
+  lcd.fillRect(0, 0, SCR_W, 44, COL_UI_PANEL);
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+  lcd.setCursor(12, 12);
+  String title = "选择 WiFi";
+  if (wifiEntryCount > 0) title += "  " + String(wifiListPage + 1) + "/" + String(wifiPages());
+  lcd.print(title);
+  uiButton(324, 6, 70, 32, "刷新", COL_UI_BTN, COL_UI_TEXT);
+  uiButton(402, 6, 70, 32, "关闭", COL_UI_PANEL2, COL_UI_TEXT);
+
+  if (wifiScanRunning) {
+    lcd.setTextColor(COL_UI_ACCENT, COL_UI_BG);
+    lcd.setCursor(24, 126);
+    lcd.print("正在扫描 2.4G WiFi...");
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+    lcd.setCursor(24, 156);
+    lcd.print("请稍候（约 2-4 秒）");
+  } else if (wifiEntryCount == 0) {
+    lcd.setTextColor(COL_UI_WARN, COL_UI_BG);
+    lcd.setCursor(24, 126);
+    lcd.print("没有找到 2.4G WiFi");
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+    lcd.setCursor(24, 156);
+    lcd.print("点「刷新」重试，或「手动输入」");
+  } else {
+    bool connected = uiStaUp();
+    int start = wifiListPage * WIFI_ROWS_PER_PAGE;
+    for (int i = 0; i < WIFI_ROWS_PER_PAGE && start + i < wifiEntryCount; i++) {
+      int idx = start + i;
+      int y = 54 + i * 38;
+      bool cur = connected && wifiEntries[idx].ssid == String(cfg.ssid);
+      uint16_t bg = cur ? COL_UI_PANEL2 : COL_UI_PANEL;
+      lcd.fillRect(8, y, 34, 6, bg);
+      lcd.drawRect(8, y, 34, 6, cur ? COL_UI_OK : COL_UI_BORDER);
+      lcd.setTextColor(COL_UI_TEXT, bg);
+      lcd.setCursor(16, y + 9);
+      lcd.print(uiClip(wifiEntries[idx].ssid, 270));
+      lcd.setTextColor(COL_UI_MUTED, bg);
+      lcd.setCursor(300, y + 9);
+      lcd.print(String(wifiEntries[idx].rssi) + "dBm");
+      lcd.setTextColor(cur ? COL_UI_OK : COL_UI_MUTED, bg);
+      lcd.setCursor(402, y + 9);
+      lcd.print(cur ? "当前" : (wifiEntries[idx].enc == WIFI_AUTH_OPEN ? "开放" : "加密"));
+    }
+  }
+  uiButton(8, 284, 96, 32, "上一页", COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(108, 284, 96, 32, "下一页", COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(212, 284, 120, 32, "手动输入", COL_UI_BTN, COL_UI_TEXT);
+  uiButton(340, 284, 132, 32, "返回", COL_UI_PANEL2, COL_UI_TEXT);
+  lcd.endWrite();
+}
+
+// ------------------------------------------------------------ password keyboard
+static void uiDrawKeyLabel(int r, int c, bool withBg) {
+  int x = c * 48 + 1;
+  int y = KB_TOP + r * KB_ROW_H + 1;
+  const char *const (*rows)[10] = uiKbSymbols ? KB_SYMBOLS : KB_LETTERS;
+  String label = rows[r][c];
+  if (!uiKbSymbols && r < 3 && uiKbShift) label.toUpperCase();
+  if (withBg) {
+    lcd.fillRect(x, y, KB_KEY_H - 2, 4, COL_UI_BTN);
+    lcd.drawRect(x, y, KB_KEY_H - 2, 4, COL_UI_BORDER);
+  } else {
+    // Clear only the glyph area; key background/border stay untouched.
+    lcd.fillRect(x + 8, y + 7, 30, 20, COL_UI_BTN);
+  }
+  int tw = lcd.textWidth(label.c_str());
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_BTN);
+  lcd.setCursor(x + (46 - tw) / 2, y + (KB_KEY_H - 2 - 16) / 2 + 1);
+  lcd.print(label);
+}
+
+static void uiDrawKeyboardField() {
+  lcd.startWrite();
+  lcd.fillRect(8, 464, 30, 5, COL_UI_PANEL2);
+  lcd.drawRect(8, 464, 30, 5, COL_UI_BORDER);
+  String &target = uiKbForSsid ? uiSsid : uiPass;
+  String shown;
+  if (uiKbForSsid || uiPassShow) {
+    shown = target;
+  } else {
+    for (size_t i = 0; i < target.length(); i++) shown += '*';
+  }
+  shown += "|";
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL2);
+  lcd.setCursor(14, 45);
+  lcd.print(uiClipTail(shown, 448));
+  lcd.endWrite();
+}
+
+static void uiDrawKeyboardControls() {
+  uiButton(2, CTRL_Y, 68, CTRL_H, "取消", COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(72, CTRL_Y, 72, CTRL_H, uiKbSymbols ? "ABC" : "123",
+           uiKbSymbols ? COL_UI_BTN : COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(146, CTRL_Y, 72, CTRL_H, "Shift", uiKbShift ? COL_UI_OK : COL_UI_PANEL2,
+           uiKbShift ? COL_UI_BG : COL_UI_TEXT);
+  uiButton(220, CTRL_Y, 126, CTRL_H, "空格", COL_UI_BTN, COL_UI_TEXT);
+  uiButton(348, CTRL_Y, 62, CTRL_H, "删除", COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(412, CTRL_Y, 66, CTRL_H, "确定", COL_UI_ACCENT, COL_UI_BG);
+}
+
+static void drawKeyboard() {
+  uiFontReady();
+  lcd.startWrite();
+  lcd.fillScreen(COL_UI_BG);
+  lcd.fillRect(0, 0, SCR_W, 34, COL_UI_PANEL);
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+  lcd.setCursor(12, 9);
+  if (uiKbForSsid) lcd.print("输入 WiFi 名称");
+  else lcd.print(uiClip(String("密码: ") + uiSsid, 300));
+  if (!uiKbForSsid) uiButton(398, 4, 74, 26, uiPassShow ? "隐藏" : "显示", COL_UI_PANEL2, COL_UI_TEXT);
+  uiDrawKeyboardField();
+  for (int r = 0; r < 5; r++) {
+    for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, true);
+  }
+  uiDrawKeyboardControls();
+  lcd.endWrite();
+}
+
+// Shift changes only letter rows 0..2; 123/ABC changes every key label.
+static void uiRedrawKeyboardLayout() {
+  lcd.startWrite();
+  if (uiKbSymbols) {
+    for (int r = 0; r < 5; r++) {
+      for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, false);
+    }
+  } else {
+    for (int r = 0; r < 3; r++) {
+      for (int c = 0; c < 10; c++) uiDrawKeyLabel(r, c, false);
+    }
+  }
+  uiButton(72, CTRL_Y, 72, CTRL_H, uiKbSymbols ? "ABC" : "123",
+           uiKbSymbols ? COL_UI_BTN : COL_UI_PANEL2, COL_UI_TEXT);
+  uiButton(146, CTRL_Y, 72, CTRL_H, "Shift", uiKbShift ? COL_UI_OK : COL_UI_PANEL2,
+           uiKbShift ? COL_UI_BG : COL_UI_TEXT);
+  lcd.endWrite();
+}
+
+static void uiRedrawKeyboardShowField() {
+  lcd.startWrite();
+  lcd.fillRect(396, 2, 80, 30, COL_UI_PANEL);
+  if (!uiKbForSsid) uiButton(398, 4, 74, 26, uiPassShow ? "隐藏" : "显示", COL_UI_PANEL2, COL_UI_TEXT);
+  uiDrawKeyboardField();
+  lcd.endWrite();
+}
+
+// -------------------------------------------------------------- connect screen
+static void uiDrawConnecting() {
+  lcd.startWrite();
+  uiFontReady();
+  lcd.fillScreen(COL_UI_BG);
+  lcd.fillRect(0, 0, SCR_W, 40, COL_UI_PANEL);
+  lcd.setTextColor(COL_UI_TEXT, COL_UI_PANEL);
+  lcd.setCursor(14, 12);
+  lcd.print("连接 WiFi");
+  uiKV(14, 72, 70, "网络", uiSsid, COL_UI_TEXT, COL_UI_BG);
+  uiKV(14, 108, 70, "状态", "正在连接...", COL_UI_ACCENT, COL_UI_BG);
+  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+  lcd.setCursor(14, 184);
+  lcd.print("仅支持 2.4GHz WiFi，最多等待 15 秒");
+  uiButton(170, 244, 140, 46, "取消", COL_UI_PANEL2, COL_UI_TEXT);
+  uiConnLastSec = 0xFFFFFFFF;
+  lcd.endWrite();
+}
+
+static void uiDrawConnectingSec() {
+  lcd.startWrite();
+  uiFontReady();
+  lcd.fillRect(0, 139, SCR_W, 24, COL_UI_BG);
+  unsigned long sec = (millis() - wifiConnStartMs) / 1000;
+  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+  lcd.setCursor(14, 142);
+  lcd.print("已等待");
+  lcd.setTextColor(COL_UI_ACCENT, COL_UI_BG);
+  lcd.setCursor(84, 142);
+  lcd.print(String(sec) + " 秒...");
+  lcd.endWrite();
+}
+
+static void uiStartWifiConnect() {
+  Serial.printf("[UI] WiFi connect ssid=%s\n", uiSsid.c_str());
+  stopDeviceHttp();
+  ws.disconnect();
+  wsConnected = false;
+  wsStarted = false;
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(30);
+  WiFi.begin(uiSsid.c_str(), uiPass.c_str());
+  wifiConnStartMs = millis();
+  uiMode = UI_WIFI_CONNECT;
+  uiConnLastSec = 0xFFFFFFFF;
+  uiDrawConnecting();
+  uiDrawConnectingSec();
+}
+
+// --------------------------------------------------------------- result screen
+static void uiFieldRow(int y, const String &label, const String &value, uint16_t vcol, bool erase) {
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextSize(1);
+  lcd.setTextWrap(false);
+  if (erase) lcd.fillRect(0, y - 3, SCR_W, 22, COL_UI_BG);
+  lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+  lcd.setCursor(16, y);
+  lcd.print(label);
+  lcd.setTextColor(vcol, COL_UI_BG);
+  lcd.setCursor(88, y);
+  lcd.print(uiClip(value, SCR_W - 88 - 12));
+}
+
+static void uiDrawResultDynamic() {
+  lcd.startWrite();
+  bool staUp = uiStaUp();
+  String hostLine = String(cfg.host) + ":" + String(cfg.port) + "  WS " +
+                    (wsConnected ? "已连接" : (staUp ? "连接中" : "未连接"));
+  uiFieldRow(152, "主机", hostLine, wsConnected ? COL_UI_OK : COL_UI_WARN, true);
+  uiFieldRow(182, "时间", uiTimeText(true), COL_UI_TEXT, true);
+  lcd.endWrite();
+}
+
+static void uiDrawResult() {
+  lcd.startWrite();
+  uiFontReady();
+  lcd.fillScreen(COL_UI_BG);
+  lcd.fillRect(0, 0, SCR_W, 44, COL_UI_PANEL);
+  lcd.setTextColor(uiResultSuccess ? COL_UI_OK : COL_UI_ERR, COL_UI_PANEL);
+  lcd.setCursor(16, 13);
+  lcd.print(uiResultSuccess ? "WiFi 已连接" : "WiFi 连接失败");
+  if (uiResultSuccess) {
+    bool staUp = uiStaUp();
+    uiFieldRow(62, "网络", uiSsid, COL_UI_TEXT, false);
+    uiFieldRow(92, "IP", staUp ? WiFi.localIP().toString() : String("-"), COL_UI_ACCENT, false);
+    uiFieldRow(122, "信号", staUp ? String(WiFi.RSSI()) + " dBm" : String("-"), COL_UI_TEXT, false);
+    lcd.setFont(&fonts::efontCN_16);
+    lcd.setTextSize(1);
+    lcd.setTextWrap(false);
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+    lcd.setCursor(16, 218);
+    lcd.print(String("固件 ") + FW_VERSION + " · 点「完成」返回投屏");
+    uiButton(130, 248, 220, 46, "完成", COL_UI_ACCENT, COL_UI_BG);
+    uiDrawResultDynamic();
+    uiResultLastSec = 0xFFFFFFFF;
+  } else {
+    uiFieldRow(62, "网络", uiSsid, COL_UI_TEXT, false);
+    lcd.setFont(&fonts::efontCN_16);
+    lcd.setTextSize(1);
+    lcd.setTextWrap(false);
+    lcd.setTextColor(COL_UI_ERR, COL_UI_BG);
+    lcd.setCursor(16, 104);
+    lcd.print(uiClip(uiResultMsg, 448));
+    lcd.setTextColor(COL_UI_MUTED, COL_UI_BG);
+    lcd.setCursor(16, 158);
+    lcd.print("旧网络配置保持不变，关闭后会自动重试旧网络");
+    lcd.setCursor(16, 190);
+    lcd.print(String("固件 ") + FW_VERSION);
+    uiButton(12, 246, 140, 44, "重试", COL_UI_ACCENT, COL_UI_BG);
+    uiButton(168, 246, 144, 44, "其他 WiFi", COL_UI_BTN, COL_UI_TEXT);
+    uiButton(328, 246, 140, 44, "关闭", COL_UI_PANEL2, COL_UI_TEXT);
+  }
+  lcd.endWrite();
+}
+
+static void uiClose() {
+  uiMode = UI_NONE;
+  uiIdleShown = false;
+  wifiScanRunning = false;
+  WiFi.scanDelete();
+  Serial.println("[UI] closed");
+  if (wsConnected) {
+    requestRefreshRect(0, 0, SCR_W, SCR_H);
+    drawCornerButton();
+  } else if (!wifiScanRunning && !uiStaUp() && cfg.ssid[0]) {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    WiFi.begin(cfg.ssid, cfg.pass);
+    Serial.println("[UI] reconnect saved WiFi");
+  }
+}
+
+// ------------------------------------------------------------------ tap routes
+static void uiHandleStatusTap(int tx, int ty) {
+  if (uiHit(tx, ty, 12, 224, 224, 42)) {
+    uiMode = UI_WIFI_LIST;
+    uiStartWifiScan();
+  } else if (uiHit(tx, ty, 244, 224, 224, 42)) {
+    uiMode = UI_NONE;
+    uiIdleShown = false;
+    requestTouchCalibration = true;
+    Serial.println("[UI] touch calibration requested");
+  } else if (uiHit(tx, ty, 12, 274, 456, 38)) {
+    uiClose();
+  }
+}
+
+static void uiOpenWifiPassword() {
+  uiPass = "";
+  uiPassShow = false;
+  uiKbForSsid = false;
+  uiKbShift = false;
+  uiKbSymbols = false;
+  uiMode = UI_WIFI_PASS;
+  drawKeyboard();
+}
+
+static void uiHandleWifiListTap(int tx, int ty) {
+  if (uiHit(tx, ty, 324, 6, 70, 32)) {
+    uiStartWifiScan();
+    return;
+  }
+  if (uiHit(tx, ty, 402, 6, 70, 32)) {
+    uiClose();
+    return;
+  }
+  if (wifiScanRunning) {
+    if (uiHit(tx, ty, 340, 284, 132, 32)) uiClose();
+    return;
+  }
+  if (uiHit(tx, ty, 8, 284, 96, 32)) {
+    if (wifiListPage > 0) wifiListPage--;
+    drawWifiList();
+    return;
+  }
+  if (uiHit(tx, ty, 108, 284, 96, 32)) {
+    if (wifiListPage + 1 < wifiPages()) wifiListPage++;
+    drawWifiList();
+    return;
+  }
+  if (uiHit(tx, ty, 212, 284, 120, 32)) {
+    uiSsid = "";
+    uiKbForSsid = true;
+    uiKbShift = false;
+    uiKbSymbols = false;
+    uiMode = UI_WIFI_PASS;
+    drawKeyboard();
+    return;
+  }
+  if (uiHit(tx, ty, 340, 284, 132, 32)) {
+    uiClose();
+    return;
+  }
+  int start = wifiListPage * WIFI_ROWS_PER_PAGE;
+  for (int i = 0; i < WIFI_ROWS_PER_PAGE && start + i < wifiEntryCount; i++) {
+    int y = 54 + i * 38;
+    if (uiHit(tx, ty, 8, y, 464, 34)) {
+      uiSsid = wifiEntries[start + i].ssid;
+      Serial.printf("[UI] WiFi selected ssid=%s\n", uiSsid.c_str());
+      if (wifiEntries[start + i].enc == WIFI_AUTH_OPEN) {
+        uiPass = "";
+        uiStartWifiConnect();
+      } else {
+        uiOpenWifiPassword();
+      }
+      return;
+    }
+  }
+}
+
+static void uiHandleKeyboardTap(int tx, int ty) {
+  String &target = uiKbForSsid ? uiSsid : uiPass;
+  size_t maxLen = uiKbForSsid ? 32 : 63;
+  if (!uiKbForSsid && uiHit(tx, ty, 398, 4, 74, 26)) {
+    uiPassShow = !uiPassShow;
+    uiRedrawKeyboardShowField();
+    return;
+  }
+  if (uiHit(tx, ty, 2, CTRL_Y, 68, CTRL_H)) {
+    uiMode = UI_WIFI_LIST;
+    drawWifiList();
+    return;
+  }
+  if (uiHit(tx, ty, 72, CTRL_Y, 72, CTRL_H)) {
+    uiKbSymbols = !uiKbSymbols;
+    uiRedrawKeyboardLayout();
+    return;
+  }
+  if (uiHit(tx, ty, 146, CTRL_Y, 72, CTRL_H)) {
+    uiKbShift = !uiKbShift;
+    uiRedrawKeyboardLayout();
+    return;
+  }
+  if (uiHit(tx, ty, 220, CTRL_Y, 126, CTRL_H)) {
+    if (target.length() < maxLen) target += " ";
+    uiDrawKeyboardField();
+    return;
+  }
+  if (uiHit(tx, ty, 348, CTRL_Y, 62, CTRL_H)) {
+    if (target.length() > 0) target.remove(target.length() - 1);
+    uiDrawKeyboardField();
+    return;
+  }
+  if (uiHit(tx, ty, 412, CTRL_Y, 66, CTRL_H)) {
+    if (uiKbForSsid) {
+      uiSsid.trim();
+      if (uiSsid.length() == 0) return;
+      uiOpenWifiPassword();
+    } else {
+      uiStartWifiConnect();
+    }
+    return;
+  }
+  if (ty >= KB_TOP && ty < KB_TOP + 5 * KB_ROW_H) {
+    int r = (ty - KB_TOP) / KB_ROW_H;
+    int c = tx / 48;
+    if (r < 0 || r >= 5 || c < 0 || c >= 10) return;
+    const char *const (*rows)[10] = uiKbSymbols ? KB_SYMBOLS : KB_LETTERS;
+    String k = rows[r][c];
+    if (!uiKbSymbols && r < 3 && uiKbShift) k.toUpperCase();
+    if (target.length() + k.length() <= maxLen) {
+      target += k;
+      uiDrawKeyboardField();
+    }
+  }
+}
+
+static void uiHandleConnectTap(int tx, int ty) {
+  if (uiHit(tx, ty, 170, 244, 140, 46)) {
+    WiFi.disconnect();
+    Serial.println("[UI] WiFi connect cancelled");
+    uiMode = UI_WIFI_LIST;
+    uiStartWifiScan();
+  }
+}
+
+static void uiHandleResultTap(int tx, int ty) {
+  if (uiResultSuccess) {
+    if (uiHit(tx, ty, 130, 248, 220, 46)) uiClose();
+    return;
+  }
+  if (uiHit(tx, ty, 12, 246, 140, 44)) {
+    Serial.println("[UI] WiFi retry");
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    WiFi.begin(uiSsid.c_str(), uiPass.c_str());
+    wifiConnStartMs = millis();
+    uiMode = UI_WIFI_CONNECT;
+    uiDrawConnecting();
+    uiDrawConnectingSec();
+  } else if (uiHit(tx, ty, 168, 246, 144, 44)) {
+    uiMode = UI_WIFI_LIST;
+    uiStartWifiScan();
+  } else if (uiHit(tx, ty, 328, 246, 140, 44)) {
+    uiClose();
+  }
+}
+
+static void uiHandleTap(int tx, int ty) {
+  if (uiMode == UI_STATUS) uiHandleStatusTap(tx, ty);
+  else if (uiMode == UI_WIFI_LIST) uiHandleWifiListTap(tx, ty);
+  else if (uiMode == UI_WIFI_PASS) uiHandleKeyboardTap(tx, ty);
+  else if (uiMode == UI_WIFI_CONNECT) uiHandleConnectTap(tx, ty);
+  else if (uiMode == UI_WIFI_RESULT) uiHandleResultTap(tx, ty);
+}
+
+static void handleTouchTap(int tx, int ty) {
+  if (uiMode != UI_NONE) {
+    uiHandleTap(tx, ty);
+    return;
+  }
+  if (toastActive) {
+    dismissToast("dismissed");
+    return;
+  }
+  if (uiCornerVisible() && uiHit(tx, ty, UI_BTN_X - 28, UI_BTN_Y, UI_BTN_W + 28, UI_BTN_H + 20)) {
+    Serial.println("[UI] open status menu");
+    uiMode = UI_STATUS;
+    uiIdleShown = false;
+    uiDrawStatusMenu();
+  }
+}
+
+static void handleTouchTapTimed(int tx, int ty) {
+  unsigned long t0 = millis();
+  handleTouchTap(tx, ty);
+  unsigned long dt = millis() - t0;
+  if (dt >= 5) Serial.printf("[UI] redraw %lu ms\n", dt);
+}
+
+// ---------------------------------------------------------------- periodic UI
+static void uiTick(unsigned long now, bool staUp) {
+  if (uiMode == UI_WIFI_CONNECT) {
+    if (staUp) {
+      saveWifiConfig(uiSsid, uiPass);
+      Serial.printf("[UI] WiFi connected ssid=%s ip=%s\n", uiSsid.c_str(),
+                    WiFi.localIP().toString().c_str());
+      uiResultSuccess = true;
+      uiResultMsg = "";
+      uiMode = UI_WIFI_RESULT;
+      uiResultUntilMs = now + 5000;
+      uiDrawResult();
+    } else if (now - wifiConnStartMs > 15000) {
+      WiFi.disconnect();
+      Serial.println("[UI] WiFi connect timeout");
+      uiResultSuccess = false;
+      uiResultMsg = "连接超时：检查密码或信号（仅支持 2.4GHz）";
+      uiMode = UI_WIFI_RESULT;
+      uiDrawResult();
+    } else {
+      unsigned long sec = (now - wifiConnStartMs) / 1000;
+      if (sec != uiConnLastSec) {
+        uiConnLastSec = sec;
+        uiDrawConnectingSec();
+      }
+    }
+  } else if (uiMode == UI_WIFI_RESULT) {
+    if (uiResultSuccess) {
+      unsigned long sec = now / 1000;
+      if (sec != uiResultLastSec) {
+        uiResultLastSec = sec;
+        uiDrawResultDynamic();
+      }
+      if ((long)(now - uiResultUntilMs) >= 0) uiClose();
+    }
+  } else if (uiMode == UI_NONE) {
+    bool idle = !portalActive && !toastActive && !wsConnected;
+    if (idle) {
+      if (!uiIdleShown) {
+        uiDrawIdleStatus(true);
+        uiIdleShown = true;
+        uiIdleSecond = now / 1000;
+      } else if (now / 1000 != uiIdleSecond) {
+        uiIdleSecond = now / 1000;
+        uiDrawIdleStatus(false);
+      }
+    } else {
+      uiIdleShown = false;
+    }
+  }
 }
 
 static void showToast(const char *id, const char *app, const char *title,
@@ -658,6 +1585,7 @@ static void dismissToast(const char *action) {
     requestRefreshRect(0, 0, SCR_W, TOAST_H);
   }
   Serial.printf("[DEV] toast dismissed (%s)\n", action);
+  drawCornerButton();
 }
 
 // ============================================================ touch
@@ -670,6 +1598,7 @@ static void loadTouchCalibration() {
   prefs.end();
   if (len == sizeof(params)) {
     lcd.setTouchCalibrate(params);
+    touchCalibrated = true;
     Serial.println("[TOUCH] calibration loaded from NVS");
   } else {
     Serial.println("[TOUCH] not calibrated yet (use Web '触摸校准' or serial 'cal')");
@@ -692,10 +1621,13 @@ static void runTouchCalibration() {
   prefs.putBytes("tcal", params, sizeof(params));
   prefs.end();
   lcd.setTouchCalibrate(params);
+  touchCalibrated = true;
   Serial.printf("[TOUCH] calibration saved: %u %u %u %u %u %u %u %u\n",
                 params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
   if (wsConnected) requestRefreshRect(0, 0, SCR_W, SCR_H);
   else drawStatus("Touch OK", "calibrated");
+  uiIdleShown = false;
+  drawCornerButton();
 }
 
 // ============================================================ tiles / ws
@@ -715,7 +1647,7 @@ static void handleTiles(const uint8_t *p, size_t len) {
     }
     int row = idx / COLS;
     int col = idx % COLS;
-    if (toastActive && row * TILE < TOAST_H) {
+    if (uiTileBlocked(col, row)) {
       off += (size_t)TILE * TILE * 2;
       rxTiles++;
       continue;
@@ -734,6 +1666,13 @@ static void handleText(const uint8_t *payload, size_t length) {
   DeserializationError err = deserializeJson(doc, (const char *)payload, length);
   if (!err && strcmp(doc["type"] | "", "notify") == 0) {
     const char *id = doc["id"] | "";
+    if (uiMode != UI_NONE) {
+      char busyAck[96];
+      snprintf(busyAck, sizeof(busyAck), "{\"type\":\"notify_ack\",\"id\":\"%s\",\"action\":\"busy\"}", id);
+      ws.sendTXT(busyAck);
+      Serial.println("[UI] notify ignored while UI open");
+      return;
+    }
     const char *app = doc["app"] | "DeskCast";
     const char *title = doc["title"] | "";
     const char *body = doc["body"] | "";
@@ -765,9 +1704,11 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
              SCR_W, SCR_H, (unsigned)ESP.getFreeHeap(), WiFi.RSSI(), ip[0], ip[1], ip[2], ip[3]);
     ws.sendTXT(hello);
     Serial.printf("[DEV] WS connected hello=%s\n", hello);
+    drawCornerButton();
   } else if (type == WStype_DISCONNECTED) {
     wsConnected = false;
     toastActive = false;
+    uiIdleShown = false;
     Serial.println("[DEV] WS disconnected");
   } else if (type == WStype_BIN) {
     handleTiles(payload, length);
@@ -792,6 +1733,15 @@ static void handleSerialCommand(const String &cmd) {
   } else if (cmd == "cal") {
     requestTouchCalibration = true;
     Serial.println("[TOUCH] calibration requested");
+  } else if (cmd == "time") {
+    Serial.printf("[UI] time=%s touch=%d ui=%d\n", uiTimeText(true).c_str(),
+                  touchCalibrated ? 1 : 0, (int)uiMode);
+  } else if (cmd.startsWith("tap ")) {
+    int x = 0, y = 0;
+    if (sscanf(cmd.c_str() + 4, "%d %d", &x, &y) == 2) {
+      Serial.printf("[TOUCH] sim tap x=%d y=%d\n", x, y);
+      handleTouchTapTimed(x, y);
+    }
   } else if (cmd == "status") {
     Serial.printf("[DEV] status wifi=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u\n",
                   WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
@@ -851,6 +1801,7 @@ void setup() {
     Serial.println("[DEV] WiFi not connected; hold BOOT 2.5s to open setup portal");
     drawStatus(cfg.ssid[0] ? "WiFi FAIL" : "WiFi setup", "hold BOOT 2.5s");
   }
+  drawCornerButton();
 }
 
 void loop() {
@@ -917,14 +1868,14 @@ void loop() {
   // --- touch input: tap dismisses an active toast ---
   static bool touchDown = false;
   static unsigned long lastTouchPollMs = 0;
-  if (!portalActive && now - lastTouchPollMs >= 30) {
+  if (!portalActive && now - lastTouchPollMs >= 15) {
     lastTouchPollMs = now;
     int32_t tx = 0, ty = 0;
     bool pressed = lcd.getTouch(&tx, &ty) > 0;
     if (pressed && !touchDown) {
       touchDown = true;
       Serial.printf("[TOUCH] tap x=%d y=%d\n", (int)tx, (int)ty);
-      if (toastActive) dismissToast("dismissed");
+      handleTouchTapTimed((int)tx, (int)ty);
     } else if (!pressed && touchDown) {
       touchDown = false;
     }
@@ -937,10 +1888,14 @@ void loop() {
   if (staUp) {
     if (!staWasUp) {
       staWasUp = true;
+      uiIdleShown = false;
       Serial.printf("[DEV] WiFi OK ip=%s rssi=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      configTime(8 * 3600, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org");
       if (!portalActive && !wsStarted && cfg.host[0]) {
-        drawStatus("WiFi OK", WiFi.localIP().toString().c_str());
-        delay(200);
+        if (uiMode == UI_NONE) {
+          drawStatus("WiFi OK", WiFi.localIP().toString().c_str());
+          delay(200);
+        }
         startWs();
         startDeviceHttp();
       }
@@ -957,7 +1912,7 @@ void loop() {
         wsStarted = false;
       }
     }
-    if (!portalActive && cfg.ssid[0] && now - lastStaRetryMs > 10000) {
+    if (!portalActive && uiMode == UI_NONE && !wifiScanRunning && cfg.ssid[0] && now - lastStaRetryMs > 10000) {
       lastStaRetryMs = now;
       Serial.printf("[DEV] WiFi retry %s\n", cfg.ssid);
       WiFi.mode(WIFI_STA);
@@ -965,6 +1920,7 @@ void loop() {
       WiFi.begin(cfg.ssid, cfg.pass);
     }
   }
+  uiTick(now, staUp);
 
   // --- BOOT key: short = dismiss toast, long (2.5s) = open setup portal ---
   static bool bootWasDown = false;

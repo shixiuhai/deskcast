@@ -4,18 +4,19 @@
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.2.2）
+## 0. 当前状态快照（v0.2.3）
 
 - 硬件：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI TFT（14 pin 全接，含 XPT2046 触摸，独立 HSPI）；屏幕/背光/SPI 27MHz 已实测点亮（全屏填充 ~140ms）；触摸 4 点校准已实测并持久化到 NVS。
-- 固件（`firmware/deskcast_device`，flash 69.3% / 1.875MB app 分区，版本 `v0.2.2`）：
+- 固件（`firmware/deskcast_device`，flash 71.9% / 1.875MB app 分区，版本 `v0.2.3`）：
   - 2.4G WiFi STA（NVS 配置；编译期默认值来自可选 `secrets.h`）
   - WebSocket 客户端 + 16×16 RGB565 瓦片直写（LovyanGFX，无整帧缓冲）
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - SoftAP 配网门户（长按 BOOT 2.5s 或串口 `portal`）：`DeskCast-XXXX` / `http://192.168.4.1`，异步扫描 2.4G WiFi、保存 NVS、连上关 AP；连接失败只重试 STA
   - 设备 HTTP（STA）`GET /`、`GET/POST /config`（接收主机地址并重连 WS）、`POST /ota`（Update 库写入 OTA 分区后重启）
   - **触摸**（XPT2046，HSPI 1MHz）：Web/串口触发 4 点校准，参数存 NVS `deskcast/tcal`；点按关闭通知浮层
-  - 串口调试命令：`status` / `portal` / `reboot` / `cal`
-- 主机端（`host/deskcast_host`，版本 `0.2.2`）：
+  - **屏上触摸 UI**：右上角常驻「WiFi 设置」按钮；状态菜单（WiFi/IP/主机 WS/NTP 时间/内存/校准）、2.4G WiFi 扫描列表、屏上密码键盘（5×10 按键）、连接进度与结果页；NTP 时间（UTC+8）
+  - 串口调试命令：`status` / `portal` / `reboot` / `cal` / `time` / `tap <x> <y>`（模拟触摸）
+- 主机端（`host/deskcast_host`，版本 `0.2.3`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098`（唯一管理入口）
   - 源：测试画面 / 显示器区域（mss）/ **按窗口跟随抓屏**（X11 `xdotool`、Windows `pywin32`）
   - Web 控制台：**设备连接（ESP32 地址）**、设备状态、实时预览、显示器截图拖拽框选、**窗口下拉选择**、通知、日志、**OTA 上传**、**触摸校准**、**亮/暗主题**；独立 **API 文档页** `/api-docs`
@@ -110,6 +111,24 @@
 - 新增 `web/api.html`（`/api-docs`）：侧栏目录 + 接口说明 + 可复制代码块，覆盖通知推送、投屏源、设备连接、设备控制、状态/日志、OTA、WebSocket 协议、设备 HTTP 与 Python/JS/命令行示例；控制台顶栏和通知面板都有入口。
 - 所有页面纯静态内嵌，无外部 CDN 依赖，离线局域网可用。
 
+### 1.14 屏上触摸 UI：状态、时间与 WiFi 切换（v0.2.3）
+
+- **常驻入口**：`uiMode == UI_NONE && !toastActive && !portalActive` 时在右上角绘制 96×32 的「WiFi 设置」按钮（正好覆盖 6 列×2 行 = 12 块瓦片）；`handleTiles()` 通过 `uiTileBlocked()` 跳过该区域，避免被投影覆盖。通知浮层出现时隐藏，关闭（`dismissToast`）后重画。触摸命中区向四周外扩（x 356-479 / y 0-51），减轻电阻屏边缘误差。
+- **状态菜单**（`UI_STATUS`）：显示 WiFi SSID/RSSI、IP、主机地址与 WS 状态、NTP 日期时间、固件/Heap/触摸校准状态；按钮「切换 WiFi」「触摸校准」「关闭返回」。
+- **WiFi 扫描**（`UI_WIFI_LIST`）：**先停 WS/设备 HTTP 并断开 STA，再同步 `WiFi.scanNetworks(false, false, false, 150)`**（13 个 2.4G 信道约 2.9s），按 SSID 去重并按 RSSI 降序，最多 24 个；扫描完成后自动 `WiFi.begin()` 恢复已保存网络（WS 约 1-2s 重连），再按每页 6 行显示列表，支持刷新/翻页/手动输入 SSID；当前连接高亮「当前」。扫描期间整屏显示「正在扫描 2.4G WiFi…」，不响应列表点击。
+  - 为什么不用异步扫描：ESP32 Arduino 2.x 在 STA 已连接 + WS 推流时，`scanNetworks(true)` 会拖到超过核心内部超时（`max_ms_per_chan * 20`）返回 `WIFI_SCAN_FAILED`，并导致 WS 掉线；断开后再扫是实测最稳的路径。
+- **屏上键盘**（`UI_WIFI_PASS`）：5×10 按键（字母页 qwerty + 数字 + 常用符号；123/ABC 切符号页；Shift；空格；删除；确定；密码「显示/隐藏」），输入长度 SSID ≤32、密码 ≤63；手动输入 SSID 复用同一键盘（`uiKbForSsid`）。
+  - **按键局部刷新**：敲键/空格/删除只重画文本框（约 5-15ms）；Shift/123 只重画变化的字符标签和两个控制按钮（约 50ms）；只有进入键盘时绘制一次整屏。`lcd.startWrite()/endWrite()` 批量 SPI 事务，圆角矩形改为直角矩形（实测不增加耗时，主要耗时是整屏 fillScreen 的 ~136ms）。
+- **连接与结果**（`UI_WIFI_CONNECT` / `UI_WIFI_RESULT`）：`WiFi.begin()` 后每 15s 超时；状态页显示「已等待 N 秒」；成功后 `saveWifiConfig()` 只写 `ssid/pass` 到 NVS 并更新 `cfg`，结果页显示 IP/信号/时间/主机 WS 状态，5 秒自动或点「完成」返回；失败页可重试/换网络/关闭，关闭后自动重试旧网络配置。失败/取消不覆盖已保存 WiFi。
+- **NTP**：每次 STA 连接成功调用 `configTime(8*3600, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org")`，`uiTimeText()` 用 `localtime_r` 显示日期时间；未同步显示「NTP 同步中...」。时区固定 UTC+8。
+- **投影协调**：UI 打开期间所有瓦片在 `handleTiles()` 直接丢弃；关闭时若 WS 在线发 `refresh_rect(0,0,480,320)` 全屏重发并立即重画右上角按钮，否则立即 `WiFi.begin(cfg.ssid, cfg.pass)` 恢复旧网络；WS 断开期间显示空闲状态页（IP/主机/时间，每秒局部刷新）并保留右上角按钮。
+- **通知**：UI 打开时 `handleText()` 对 `notify` 回 `notify_ack action=busy`，不打断当前界面。
+- **触摸采样与响应优化**（v0.2.3 修复点击不灵敏/卡顿）：
+  - `Touch_XPT2046` 使用 `cfg.pin_int = -1` 强制轮询：GPIO35 是输入专用且无内部上下拉，如果 T_IRQ 没接或接触不良，原驱动会在 IRQ 读到高电平时直接返回“无触摸”，导致时好时坏；轮询每次读 57 字节约 0.5ms，主循环每 15ms 采样一次（原 30ms）。
+  - UI 绘制统一包进 `lcd.startWrite()/endWrite()`；键盘、结果页、空闲页等只刷新变化区域；退出 UI 请求全屏刷新。
+  - 串口 `tap 100 240` 这类调试命令会打印 `[UI] redraw ... ms`（≥5ms 才打印），便于回归耗时。
+- **调试**：串口 `tap x y` 走与真实触摸相同的 `handleTouchTap()`，`time` 打印当前时间/校准/UI 模式；用于无触摸条件下回归界面状态机。
+
 ## 2. 架构图
 
 ```
@@ -142,7 +161,8 @@
 │  handleTiles: 8B 头 → 16×16 RGB565 → lcd.pushImage（ILI9488, SPI 27MHz）            │
 │  handleText : notify → efontCN_16 顶部浮层（96px）；dismiss → notify_ack+refresh_rect│
 │  设备 HTTP :80：GET /（版本）/ GET|POST /config（主机地址）/ POST /ota（Update→重启） │
-│  触摸：XPT2046 HSPI（25/26/33/34）+ 4 点校准 NVS；点按关通知                        │
+│  触摸：XPT2046 HSPI（25/26/33/34）+ 4 点校准 NVS；点按关通知 + 屏上 WiFi/状态 UI    │
+│  UI：右上角 WiFi 设置按钮（跳过 12 块瓦片）/ 状态菜单 / WiFi 扫描+键盘 / NTP 时间    │
 │  状态：每 5s 发 heap/rssi/rx_tiles/seq                                               │
 └────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -160,7 +180,7 @@ deskcast/
 │   └── wiring.md               3.5" TFT ↔ ESP32 实测接线表
 ├── firmware/
 │   ├── tft_bringup/            屏幕点亮诊断（ILI9488/ST7796 × invert 轮换）
-│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/触摸/配网/OTA/地址配置）
+│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/触摸/屏上菜单/配网/OTA/地址配置）
 │       ├── platformio.ini      espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv      OTA 双 app 各 1.875MB
 │       ├── include/secrets.example.h
@@ -198,6 +218,7 @@ deskcast/
 | D-06 页面 | `drawStatus()` | 🟡 WiFi/WS 状态页；设置/历史页 ⏳ |
 | D-07 按键 | `loop()` BOOT 检测 | 🟡 短按关通知 ✅；长按 2.5s 配网 ✅；翻页/菜单 ⏳ |
 | D-08 触摸 | `LGFX` 内 `Touch_XPT2046`（HSPI）；`loadTouchCalibration()`/`runTouchCalibration()`；`handleText()` `touch_cal`；主循环 30ms 轮询 `getTouch()` | ✅ 4 点校准 → NVS 持久化 → 重启加载实测；点按关闭通知浮层；配网时暂停 |
+| D-12 屏上状态/WiFi 切换 | `uiDrawStatusMenu/drawWifiList/drawKeyboard/uiDrawConnecting/uiDrawResult`、`uiTick`、`handleTouchTap`、`saveWifiConfig`、`configTime` | ✅ 右上角按钮/状态菜单/扫描列表/键盘/连接进度/结果页/NTP 时间；串口 `tap` 模拟走通菜单、扫描 24 网络、键盘、关闭流程；`time` 输出 NTP 时间 |
 | D-09 OTA | `setupDeviceHttpRoutes()`、`partitions.csv` | ✅ `/ota` + Update 库；双 app 分区；实测 v0.2.0→v0.2.1-ota 成功 |
 | D-10 统计 | 5s `status` JSON | ✅ |
 | D-11 可靠性 | WiFi 重试 / WS 重连 / 设备 HTTP 随 WiFi 启停 | 🟡 看门狗未加 |
@@ -232,7 +253,7 @@ deskcast/
 | P-04 通知 | `notify` + `notify_ack` | ✅ |
 | P-05 控制 | `refresh_rect`；`{"type":"cmd","name":"touch_cal"}`；设备 HTTP `/config` 更新时间主机地址；OTA 走设备 HTTP `/ota` | 🟡 触摸校准/地址配置已用；亮度/翻页指令 ⏳ |
 | P-06 发现 | — | ⏳ |
-| P-07 版本化 | hello `proto:1` / `fw: v0.2.2` | 🟡 版本显示；不兼容拒绝 ⏳ |
+| P-07 版本化 | hello `proto:1` / `fw: v0.2.3` | 🟡 版本显示；不兼容拒绝 ⏳ |
 
 ## 5. 协议与 API 速查
 
@@ -241,7 +262,7 @@ deskcast/
 设备 → 主机：
 
 ```json
-{"type":"hello","proto":1,"fw":"v0.2.2","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
+{"type":"hello","proto":1,"fw":"v0.2.3","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
 {"type":"status","heap":239000,"rssi":-30,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -287,7 +308,7 @@ count × { u16 tile_index | u8[512] RGB565 }      // tile_index = row*30 + col
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/` | `{"device":"DeskCast","fw":"v0.2.2"}` |
+| GET | `/` | `{"device":"DeskCast","fw":"v0.2.3"}` |
 | GET | `/config` | 设备当前保存的主机地址/端口、名字、设备 IP |
 | POST | `/config` | `{"host":"192.168.1.20","port":8098}` → 保存 NVS 并重连 WS |
 | POST | `/ota` | multipart 固件上传（Update → 重启） |
@@ -327,12 +348,13 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 触摸（v0.2.1）：Web 触发「触摸校准」→ 主机日志 `指令 touch_cal -> 1 台设备` → 屏幕点完 4 点 → 设备请求全屏刷新（`refresh_rect (0,0,480,320) -> 600 块`）；复位后串口 `[TOUCH] calibration loaded from NVS`，3s 内重连 WS，说明校准参数已写入 NVS 并在重启后加载。
 - 设备地址配置（v0.2.2）：控制台 `POST /api/device/connect {"address":"<esp32-ip>"}` → 设备返回 `{"ok":true,"fw":"v0.2.2","host":"<主机IP>","port":8098}`；设备断开旧会话并在 ~1s 内以新会话 hello 重连；`deskcast.json` 写入 `device_address` 与 `fps`。
 - 配置文件（v0.2.2）：在空目录启动主机端后生成 `deskcast.json`（`{"device_address":"","fps":10}`），启动日志打印配置文件路径。
+- 屏上触摸 UI（v0.2.3）：串口模拟触摸 `tap 420 16` → `[UI] open status menu`（redraw 271-272ms）；`tap 100 240` → `[UI] WiFi scan started` → `raw=49 networks=24 (2922 ms)`（连接状态下同步扫描）→ 自动恢复 WiFi，约 0.5-1.7s 后 WS 重连；`tap 272 300`（手动输入）→ 键盘整屏 213-221ms；敲键/删除/空格 5-15ms；Shift/123 切换 48-49ms；取消/返回/关闭正常，退出后全屏刷新。完整连接路径：手动输入 SSID → 密码 → `[UI] WiFi connect`（连接页 262ms）→ `[UI] WiFi connected ... ip=...`（结果页）→ 约 5s 自动 `[UI] closed` → 主机收到 `refresh_rect (0,0,480,320) -> 600 块`；`time` 输出 `2027-01-01 20:06:44`（NTP 已同步），`touch=1`，ui=0。
 - Linux 通知监听：`dbus-run-session` 私人总线上假 `org.freedesktop.Notifications` 服务 `Notify("TestApp","测试标题","测试正文")` → agent 收到通知。
 - 打包/服务：`dist/deskcast-host --no-tray --port 8099` 启动，`/api/status` 返回 `0.2.0`，`/` 返回控制台页面。
 - 单测：`pytest -q host/tests/test_deskcast.py` → **12 passed**（含 `/api-docs`、`/style.css`、`/theme.js`、设备地址校验与配置持久化）。
 - 踩坑：portal 毫秒计时下溢（改用 `millis() - ts`）；同步 `scanNetworks()` 阻塞门户（改异步+缓存）；Links2004 客户端心跳 ~3s 掉线（去心跳）；`deviceHttp` 忘记 `handleClient()`（已补）；PlatformIO 9.x 工具链过大（固定 6.13.0）；串口被其他程序占用。
 
-## 8. 已知限制 / 未纳入 v0.2.2
+## 8. 已知限制 / 未纳入 v0.2.3
 
 | 项 | 说明 |
 |---|---|
@@ -345,6 +367,7 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 | 多设备 UI（H-09） | 服务端支持多会话，Web 只展示第一台 |
 | 设备端设置/翻页、看门狗 | 未做（BOOT 短按关通知、长按配网已做） |
 | 设置页（W-04） | fps/源/通知/OTA 已可调；token/亮度/设备名等设置项未做 |
+| 屏上 WiFi（D-12） | 仅 2.4G；NTP 固定 UTC+8；无 WPS；WiFi 列表最多 24 个、每页 6 个；WPA3/企业认证不支持；屏上键盘为 ASCII；投影/通知与 UI 同屏时通知回 busy；进入列表扫描会断开 STA 约 3s（完成后自动恢复已保存网络） |
 
 ## 9. 后续计划
 
@@ -359,4 +382,4 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 公开仓库不提交：私有笔记、`include/secrets.h`、`.venv`、`.pio`、`host/build|dist`、日志、`esp32-probe/` 本机备份（见 `.gitignore`）。
 - 命名：目录/文件用功能语义名（`tft_bringup`、`deskcast_device`、`deskcast_host`）。
 - Python 导入：全部放文件顶部，使用包名绝对导入（`from deskcast_host.tiles import ...`）。
-- 注释：协议字段、瓦片/浮层/触摸/配网/OTA/设备地址配置关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。
+- 注释：协议字段、瓦片/浮层/触摸/屏上 UI/配网/OTA/设备地址配置关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。

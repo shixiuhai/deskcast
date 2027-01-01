@@ -1,6 +1,6 @@
 # 3.5" TFT ↔ ESP32 接线（显示 + 触摸，完整版）
 
-状态：**显示已实测点亮**（2027-01-01）；**触摸已接线、4 点校准与 NVS 保存已实测**（v0.2.1 起）。
+状态：**显示已实测点亮**（2027-01-01）；**触摸已接线、4 点校准与 NVS 保存已实测**（v0.2.1 起）；v0.2.3 起屏上提供常驻「WiFi 设置」按钮、状态菜单与 WiFi 扫描/键盘。
 面板：`480x320 V1.0` 红板，14-pin SPI，驱动 IC **ILI9488**（invert=0，SPI 27MHz），板载 **XPT2046** 电阻触摸。
 固件引脚定义见 `firmware/deskcast_device/src/main.cpp` 顶部 `PIN_*` 常量；开发板为 ESP32 30-pin DOIT DevKit V1（USB 口为 CP2102）。
 
@@ -51,7 +51,7 @@
 | 11 T_CS | 触摸片选 | **D33** | 右列 9 | GPIO33 | ESP32 输出 |
 | 12 T_DIN | 触摸 SPI 数据入 | **D26** | 右列 7（第 7 行右） | GPIO26 | HSPI MOSI（ESP32→XPT2046），**不是接 D34** |
 | 13 T_DO | 触摸 SPI 数据出 | **D34** | 右列 12 | GPIO34 | HSPI MISO（XPT2046→ESP32），输入专用脚 |
-| 14 T_IRQ | 触摸中断（可选） | **D35** | 右列 11 | GPIO35 | 输入专用脚，可不接；驱动每 30ms 轮询 |
+| 14 T_IRQ | 触摸中断（可选） | **D35** | 右列 11 | GPIO35 | 输入专用脚，可不接；固件为纯轮询不使用该脚（`pin_int=-1`） |
 
 ## 接线表（显示 9 针，已验证）
 
@@ -78,7 +78,7 @@
 | T_IRQ | D35 | GPIO35 | 可选；输入专用脚，不接则轮询（需模块上有上拉或外接 10k 到 3.3V） |
 
 - 显示 SPI 用 VSPI（18/19/23，27MHz），触摸用 HSPI（25/26/33/34，1MHz 左右），两套总线互不干扰；显示引脚不动。
-- T_IRQ 可不接：驱动每 30ms 轮询一次 `getTouch()`，不依赖中断。
+- T_IRQ 可不接：固件把驱动设为纯轮询（`cfg.pin_int = -1`，每 15ms 调用 `getTouch()`），不看 T_IRQ 电平；接了也不影响。
 - 触摸的 T_DIN / T_DO 方向最容易接反：T_DIN 接 ESP32 的输出脚 D26，T_DO 接 ESP32 的输入脚 D34。
 - 屏上 VCC/GND 先接 3V3 或 VIN 都可以；逻辑电平是 3.3V，SDI/SCK/CS/DC/RESET 等数据脚不要接 5V。
 
@@ -88,7 +88,7 @@
 |---|---|
 | 显示 SPI（VSPI，27MHz） | SCK=GPIO18、MOSI=GPIO23、MISO=GPIO19、CS=GPIO4 |
 | 显示控制 | DC/RS=GPIO16（RX2 丝印）、RESET=GPIO17（TX2 丝印）、背光 LED=GPIO32 |
-| 触摸 SPI（HSPI，1MHz） | SCLK=GPIO25、MOSI=GPIO26、MISO=GPIO34、CS=GPIO33、IRQ=GPIO35（可选） |
+| 触摸 SPI（HSPI，1MHz） | SCLK=GPIO25、MOSI=GPIO26、MISO=GPIO34、CS=GPIO33；IRQ=GPIO35 可接可不接（固件纯轮询不使用） |
 | 按键 | BOOT=GPIO0（短按关通知/长按 2.5s 配网）、EN=复位（硬件） |
 | 串口 USB | GPIO1(TX0)/GPIO3(RX0) 经 CP2102 接 USB，固件日志 115200 |
 | 未使用（可扩展） | GPIO13、GPIO14、GPIO21、GPIO22、GPIO27、GPIO36、GPIO39（I2S 功放/喇叭等） |
@@ -98,12 +98,13 @@
 ## 触摸校准与使用（v0.2.1）
 
 1. 刷入 v0.2.1 固件并连上主机端。
-2. 触发校准（二选一）：
+2. 触发校准（三选一）：
+   - 屏幕右上角「WiFi 设置」→ 状态菜单「触摸校准」；
    - Web 控制台点「触摸校准」，主机下发 `{"type":"cmd","name":"touch_cal"}`；
    - 串口发一行 `cal`。
 3. 屏幕清屏并提示“触摸校准：依次点四个角点”；用笔尖或指甲依次点四个标记点，点完自动保存。
 4. 校准参数（8 个 `uint16`）写入 NVS 的 `deskcast/tcal`，串口打印 `[TOUCH] calibration saved: ...`；重启后打印 `[TOUCH] calibration loaded from NVS` 并自动生效，重新烧录 app/OTA 不会丢（`erase_flash` 会清掉，需要重新校准）。
-5. 校准后点击屏幕会打印 `[TOUCH] tap x=... y=...`；当前交互是**点按关闭正在显示的通知浮层**（发送 `notify_ack` + `refresh_rect(0,0,480,96)`）。
+5. 校准后点击屏幕会打印 `[TOUCH] tap x=... y=...`；交互包括：点按关闭通知浮层（`notify_ack` + `refresh_rect(0,0,480,96)`）、点右上角「WiFi 设置」打开状态/WiFi 菜单、点「触摸校准」重新校准。
 6. 如果四个点没有点完（例如中途断电/复位），旧校准保持不变；校准提示期间 WebSocket 可能短暂无响应，属正常（`loop` 阻塞在 4 点采样），点完自动恢复。
 
 排查：
