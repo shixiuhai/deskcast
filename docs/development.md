@@ -238,6 +238,13 @@ pio run -d firmware/tft_bringup
 10. Web/API：亮暗主题切换刷新后保持；`/api-docs` 页面可打开、代码块可复制；日志/历史正常。
 11. 单文件：`scripts/build_linux.sh` → 空目录运行 `dist/deskcast-host --no-tray --port 8099` → 当前目录生成 `deskcast.json`，`/`、`/api-docs`、`/style.css`、`/theme.js`、`/api/settings` 均 200。
 
+### 4.6 投屏优化参数速查
+
+- `firmware/deskcast_device/src/main.cpp`：`SPI_WRITE_HZ` 默认 `40000000`（40MHz）；若长杜邦线出现花屏/不稳定改为 `27000000`。
+- 瓦片合并：`MAX_RUN_TILES=16`、`stageBuf` 固定行跨度（16 块宽）暂存，flush 时按实际宽度紧凑拷到 `runBuf` 再 `pushImage`；不要在写入过程中改变行跨度。
+- JPEG 视频模式：`agent.py::_encode_jpeg` 质量优先（默认 q45、优先 ≤10KB、质量下限 25、WS 硬上限 14.8KB）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
+- 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
+
 ## 6. 发布流程（公开 GitHub 仓库）
 
 公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.1`；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
