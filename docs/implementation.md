@@ -332,6 +332,7 @@ scripts/build_linux.sh        # -> dist/deskcast-host
   - 瓦片模式：设备端 16 块消息渲染实测 ~3.8ms/条（600 块≈150ms，SPI 上限 ~6.5fps）；受 2.4G 高延迟（ping 平均 80–125ms）+ lwIP 5760B 接收窗口限制，TCP 有效 ~60KB/s → 满屏约 1fps。
   - JPEG 视频/自动大变化（q≥25、优先 ≤10KB）：每帧约 9–12KB，实测持续 **6–8fps**（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），设备 heap 稳定 ~216–225KB；auto 模式滚动页面用整帧 JPEG，一帧覆盖整屏，消除逐行从上到下刷屏。
 - **测试**：`pytest -q host/tests/test_deskcast.py` → **15 passed**（新增编码、设备信息/重启、窗口预览错误、pack_tiles 等）。
+- **图标（v0.3.3）**：`host/assets/deskcast.ico`（7 个尺寸 16–256）、`deskcast.png`；Linux 单文件 `/favicon.ico`、`/icon.png` 返回 200；Windows exe 经 pefile 检查包含 `RT_ICON` ×7 + `RT_GROUP_ICON`。
 - **已知环境问题**：测试机有线+无线双网卡同网段同时启用时，到 ESP32 的 TCP 窗口停顿更严重；关闭备用无线后延迟和吞吐改善。
 
 ## 8. 已知限制 / 未纳入 v0.3.2
