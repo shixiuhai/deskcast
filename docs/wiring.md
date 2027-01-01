@@ -9,7 +9,7 @@
 1 VCC | 2 GND | 3 CS | 4 RESET | 5 DC/RS | 6 SDI(MOSI) | 7 SCK | 8 LED | 9 SDO(MISO) | 10 T_CLK | 11 T_CS | 12 T_DIN | 13 T_DO | 14 T_IRQ
 ```
 
-- 前 9 针接 ESP32；后 5 针（TOUCH，XPT2046）v1 先不接。
+- 前 9 针是显示（v0.2.0 起接入）；后 5 针是触摸（XPT2046，v0.2.1 起接入，见下文触摸接线）。
 - 板上 U2 = 16 脚触摸 IC（XPT2046 兼容）；Q1 = 背光三极管（LED 脚是控制端，可 PWM 调光）；U1 为小板载稳压/器件。
 - VCC 可接 3V3 或 VIN(5V)；逻辑 3.3V，数据脚绝不能接 5V。
 
@@ -47,7 +47,7 @@
 | LED | **D32** | 右列 10 | GPIO32 |
 | SDO(MISO) | **D19** | 左列 10 | GPIO19 |
 
-触摸（XPT2046，板载 U2，支持单点电阻触摸；v0.2.0 固件尚未启用）：推荐用**独立 HSPI + 空闲脚**，不共用显示 SPI：
+触摸（XPT2046，板载 U2，支持单点电阻触摸；**v0.2.1 固件已启用**）：使用**独立 HSPI + 空闲脚**，不共用显示 SPI：
 
 | 屏触摸引脚 | ESP32 丝印 | GPIO | 说明 |
 |---|---|---|---|
@@ -58,7 +58,25 @@
 | T_IRQ | D35 | GPIO35 | 可选；输入专用脚，不接则轮询（需模块上有上拉或外接 10k 到 3.3V） |
 
 - 显示 SPI 用 VSPI（18/19/23，27MHz），触摸用 HSPI（25/26/33/34，1MHz 左右），互不干扰；显示引脚不动。
+- T_IRQ 可不接：驱动每 30ms 轮询一次 `getTouch()`，不依赖中断。
 - 剩余空闲脚：GPIO13、14、21、22、27、36、39（足够以后接 I2S 功放/喇叭）。
+
+## 触摸校准与使用（v0.2.1）
+
+1. 刷入 v0.2.1 固件并连上主机端。
+2. 触发校准（二选一）：
+   - Web 控制台点「触摸校准」，主机下发 `{"type":"cmd","name":"touch_cal"}`；
+   - 串口发一行 `cal`。
+3. 屏幕清屏并提示“触摸校准：依次点四个角点”；用笔尖或指甲依次点四个标记点，点完自动保存。
+4. 校准参数（8 个 `uint16`）写入 NVS 的 `deskcast/tcal`，串口打印 `[TOUCH] calibration saved: ...`；重启后打印 `[TOUCH] calibration loaded from NVS` 并自动生效，重新烧录 app/OTA 不会丢（`erase_flash` 会清掉，需要重新校准）。
+5. 校准后点击屏幕会打印 `[TOUCH] tap x=... y=...`；当前交互是**点按关闭正在显示的通知浮层**（发送 `notify_ack` + `refresh_rect(0,0,480,96)`）。
+6. 如果四个点没有点完（例如中途断电/复位），旧校准保持不变；校准提示期间 WebSocket 可能短暂无响应，属正常（`loop` 阻塞在 4 点采样），点完自动恢复。
+
+排查：
+
+- 完全没有 `[TOUCH] tap`：检查 T_CLK/T_DIN/T_DO/T_CS 四根线（D25/D26/D34/D33）是否接反（T_DIN 是 ESP32→屏，T_DO 是屏→ESP32，容易接反）；确认 `lcd.getTouch()` 能读到值。
+- 坐标偏移/方向反：重新做一次 4 点校准。
+- 日志 `not calibrated yet`：还没校准或 NVS 被清空，重新触发校准。
 
 ## 核对要点（踩过的坑）
 
@@ -72,6 +90,6 @@
 ## 诊断与实测数据
 
 - `firmware/tft_bringup`：每 4 秒轮换 4 种配置（红 ILI9488 inv0 / 绿 ILI9488 inv1 / 蓝 ST7796 inv0 / 黄 ST7796 inv1），BOOT 键手动切换，用于确认面板型号/invert。
-- `firmware/deskcast_device`：ILI9488 invert=0，SPI 27MHz；WiFi + WebSocket `ws://<主机IP>:8098/ws/device`，16×16 瓦片 RGB565 直写。
+- `firmware/deskcast_device`：ILI9488 invert=0，SPI 27MHz；WiFi + WebSocket `ws://<主机IP>:8098/ws/device`，16×16 瓦片 RGB565 直写；v0.2.1 起 XPT2046 走 HSPI（D25/D26/D34/D33），支持 4 点校准与点击关通知。
 - 实测：480×320 全屏填充 ≈140ms @27MHz（≈7fps，与 ILI9488 18-bit 色理论值一致）。
 - 读 ID 不可靠（`0xD3` → `FF FF FF FF`，`0x04` → `2A 40 33 00`），以实际显示配置为准。

@@ -291,6 +291,21 @@ class Agent:
         self.log.add(f"通知 {nid}：{title!r} -> {delivered} 台设备")
         return item, delivered
 
+    # ----------------------------------------------------------------- commands
+    async def send_command(self, name: str) -> int:
+        """Send a control command JSON (`{"type":"cmd","name":...}`) to devices."""
+        frame = json.dumps({"type": "cmd", "name": name})
+        delivered = 0
+        for dev in list(self.devices.values()):
+            try:
+                async with dev.send_lock:
+                    await dev.ws.send_text(frame)
+                delivered += 1
+            except Exception as e:
+                self.log.add(f"指令发送失败 {dev.peer}：{e}", "error")
+        self.log.add(f"指令 {name} -> {delivered} 台设备")
+        return delivered
+
     # --------------------------------------------------------------------- OTA
     async def flash_firmware(self, data: bytes) -> dict:
         """Upload a firmware image to the first connected device's /ota endpoint."""

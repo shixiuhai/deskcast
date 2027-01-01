@@ -116,6 +116,12 @@ def create_app(agent: Agent) -> FastAPI:
         )
         return {"ok": True, "id": item["id"], "delivered": delivered, "notification": item}
 
+    @app.post("/api/device/calibrate")
+    async def api_device_calibrate() -> dict:
+        """Ask the device to enter interactive touch calibration."""
+        delivered = await agent.send_command("touch_cal")
+        return {"ok": True, "delivered": delivered}
+
     @app.post("/api/ota")
     async def api_ota(request: Request) -> dict:
         """Upload a firmware image (raw body) and forward it to the device /ota."""

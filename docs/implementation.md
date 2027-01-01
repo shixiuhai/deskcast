@@ -4,24 +4,25 @@
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.2.0）
+## 0. 当前状态快照（v0.2.1）
 
-- 硬件：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI TFT（14 pin，XPT2046 触摸未接）；屏幕/背光/SPI 27MHz 已实测点亮（全屏填充 ~140ms）。
-- 固件（`firmware/deskcast_device`，flash 68.2% / 1.875MB app 分区，版本 `v0.2.0`）：
+- 硬件：ESP32 30-pin + 3.5" 480×320 ILI9488 SPI TFT（14 pin 全接，含 XPT2046 触摸，独立 HSPI）；屏幕/背光/SPI 27MHz 已实测点亮（全屏填充 ~140ms）；触摸 4 点校准已实测并持久化到 NVS。
+- 固件（`firmware/deskcast_device`，flash 68.8% / 1.875MB app 分区，版本 `v0.2.1`）：
   - 2.4G WiFi STA（NVS 配置；编译期默认值来自可选 `secrets.h`）
   - WebSocket 客户端 + 16×16 RGB565 瓦片直写（LovyanGFX，无整帧缓冲）
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - SoftAP 配网门户（长按 BOOT 2.5s 或串口 `portal`）：`DeskCast-XXXX` / `http://192.168.4.1`，异步扫描 2.4G WiFi、保存 NVS、连上关 AP；连接失败只重试 STA
   - 设备 HTTP（STA）`GET /`、`POST /ota`（Update 库写入 OTA 分区后重启）
-  - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.2.0`）：
+  - **触摸**（XPT2046，HSPI 1MHz）：Web/串口触发 4 点校准，参数存 NVS `deskcast/tcal`；点按关闭通知浮层
+  - 串口调试命令：`status` / `portal` / `reboot` / `cal`
+- 主机端（`host/deskcast_host`，版本 `0.2.1`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098`（唯一管理入口）
   - 源：测试画面 / 显示器区域（mss）/ **按窗口跟随抓屏**（X11 `xdotool`、Windows `pywin32`）
-  - Web 控制台：设备状态、实时预览、显示器截图拖拽框选、**窗口下拉选择**、通知、日志、**OTA 上传**
+  - Web 控制台：设备状态、实时预览、显示器截图拖拽框选、**窗口下拉选择**、通知、日志、**OTA 上传**、**触摸校准**
   - 通知入口：`POST /api/notify`、CLI `notify`、Linux D-Bus 监听（`--notify-listen`）
   - 托盘模式（`pystray`，`--no-tray` 关闭）+ PyInstaller 单文件（Linux 已构建验证，Windows 由 CI 构建）
   - 单元/接口测试 11 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 打包）
-- 硬件/后续项：提示音（喇叭未接）、触摸（XPT2046 未接）、Wayland portal、Windows MSIX 通知、token 鉴权、UDP 发现、多设备切换 UI 见 §8。
+- 硬件/后续项：提示音（喇叭未接）、Wayland portal、Windows MSIX 通知、token 鉴权、UDP 发现、多设备切换 UI 见 §8。
 
 ## 1. 设计思路
 
@@ -87,6 +88,14 @@
 - `__main__.py`：有桌面显示且 pystray 可用时启动托盘（Linux 设 `PYSTRAY_BACKEND=xorg` 避免依赖 AppIndicator；托盘失败自动回退为前台服务）；无显示/`--no-tray` 直接 uvicorn 前台。
 - PyInstaller：`deskcast_main.py` 入口，`--add-data deskcast_host/web` 带入页面；`scripts/build_linux.sh` 已在本机构建并启动验证（`dist/deskcast-host`，`--no-tray` 启动 Web Console 正常）；Windows 用 `scripts/build_windows.ps1` / CI。
 
+### 1.11 触摸（XPT2046）
+
+- 触摸走独立 HSPI（SCLK=25、MOSI=26、MISO=34、CS=33，1MHz，IRQ 35 可选），不共用显示 VSPI（18/19/23），显示刷新不受影响。
+- LovyanGFX `Touch_XPT2046` + `lcd.calibrateTouch()` 做 4 点校准；8 个 `uint16` 参数存 NVS `deskcast/tcal`，开机 `loadTouchCalibration()` 恢复，OTA 换 app 不丢（`erase_flash` 会清）。
+- 校准入口：Web 控制台「触摸校准」→ `POST /api/device/calibrate` → `Agent.send_command("touch_cal")` → 设备 `{"type":"cmd","name":"touch_cal"}`；或串口 `cal`。校准完成后若 WS 在线发 `refresh_rect(0,0,480,320)` 恢复画面。
+- 使用：主循环每 30ms 轮询 `lcd.getTouch()`，上升沿记录 `[TOUCH] tap x= y=`；有通知浮层时点击触发 `dismissToast("dismissed")`（`notify_ack` + 顶部 96px 刷新）。配网门户激活时暂停触摸轮询。
+- 已知边界：`calibrateTouch()` 是阻塞式 4 点采样，校准期间主循环停转、WS/串口短暂无响应；点完自动恢复。
+
 ## 2. 架构图
 
 ```
@@ -119,6 +128,7 @@
 │  handleTiles: 8B 头 → 16×16 RGB565 → lcd.pushImage（ILI9488, SPI 27MHz）            │
 │  handleText : notify → efontCN_16 顶部浮层（96px）；dismiss → notify_ack+refresh_rect│
 │  设备 HTTP :80：GET /（版本）/ POST /ota（Update → 重启）                            │
+│  触摸：XPT2046 HSPI（25/26/33/34）+ 4 点校准 NVS；点按关通知                        │
 │  状态：每 5s 发 heap/rssi/rx_tiles/seq                                               │
 └────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -136,7 +146,7 @@ deskcast/
 │   └── wiring.md               3.5" TFT ↔ ESP32 实测接线表
 ├── firmware/
 │   ├── tft_bringup/            屏幕点亮诊断（ILI9488/ST7796 × invert 轮换）
-│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/配网/OTA）
+│   └── deskcast_device/        设备固件（WiFi/瓦片/通知/触摸/配网/OTA）
 │       ├── platformio.ini      espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv      OTA 双 app 各 1.875MB
 │       ├── include/secrets.example.h
@@ -172,7 +182,7 @@ deskcast/
 | D-05 声音 | — | ⏳ 喇叭模块未接（硬件未到位） |
 | D-06 页面 | `drawStatus()` | 🟡 WiFi/WS 状态页；设置/历史页 ⏳ |
 | D-07 按键 | `loop()` BOOT 检测 | 🟡 短按关通知 ✅；长按 2.5s 配网 ✅；翻页/菜单 ⏳ |
-| D-08 触摸 | — | ⏳ XPT2046 未接（硬件未到位） |
+| D-08 触摸 | `LGFX` 内 `Touch_XPT2046`（HSPI）；`loadTouchCalibration()`/`runTouchCalibration()`；`handleText()` `touch_cal`；主循环 30ms 轮询 `getTouch()` | ✅ 4 点校准 → NVS 持久化 → 重启加载实测；点按关闭通知浮层；配网时暂停 |
 | D-09 OTA | `setupDeviceHttpRoutes()`、`partitions.csv` | ✅ `/ota` + Update 库；双 app 分区；实测 v0.2.0→v0.2.1-ota 成功 |
 | D-10 统计 | 5s `status` JSON | ✅ |
 | D-11 可靠性 | WiFi 重试 / WS 重连 / 设备 HTTP 随 WiFi 启停 | 🟡 看门狗未加 |
@@ -182,7 +192,7 @@ deskcast/
 | 需求 | 实现位置 | 状态 / 说明 |
 |---|---|---|
 | H-01 形态/托盘/单文件 | `__main__.py`、`deskcast_main.py`、`scripts/build_*` | ✅ Linux PyInstaller 单文件已构建运行验证；托盘 pystray（`--no-tray` 可关）；Windows 由 `build_windows.ps1` / CI 构建 |
-| H-02 Web 控制台 | `server.py` + `web/index.html` | ✅ 状态/预览/显示器框选/窗口选择/通知/日志/OTA |
+| H-02 Web 控制台 | `server.py` + `web/index.html` | ✅ 状态/预览/显示器框选/窗口选择/通知/日志/OTA/触摸校准 |
 | H-03 投屏源 | `sources.py`；`/api/source`、`/api/windows` | ✅ 测试画面、区域（mss）、窗口跟随（xdotool / pywin32）；Xvfb 实测窗口列举与窗口源；Wayland portal ⏳ |
 | H-04 瓦片增量 | `tiles.py`、`agent.py::_send_loop` | ✅ keyframe/差分/8 块分批/强制刷新区域 |
 | H-05 节拍 | `Agent.set_fps`、producer | ✅ 1–30fps |
@@ -191,7 +201,7 @@ deskcast/
 | H-08 安装/防火墙 | `development.md` 发布/排查章节 | 🟡 文档给出 netsh/ufw 提示；安装包 ⏳ |
 | H-09 多设备 | `devices` 字典 | 🟡 服务端支持多会话；Web 暂展示第一台 |
 | H-10 安全 | — | ⏳ token 鉴权未做（当前仅局域网） |
-| W-01~W-06 | `web/index.html` | ✅ 状态/预览/源/窗口/通知/日志/OTA；设置页 ⏳ |
+| W-01~W-06 | `web/index.html` | ✅ 状态/预览/源/窗口/通知/日志/OTA/触摸校准；设置页 ⏳ |
 | W-07 跨平台统一 Web 管理 | `server.py` 内嵌静态页 | ✅ 每个平台二进制启动同一控制台 |
 
 ### 协议（P）
@@ -202,9 +212,9 @@ deskcast/
 | P-02 握手 | `hello`（含 `fw` 版本）+ `hello_ack` | ✅ |
 | P-03 瓦片帧 | `tiles.py::build_msg` ↔ `handleTiles` | ✅ |
 | P-04 通知 | `notify` + `notify_ack` | ✅ |
-| P-05 控制 | `refresh_rect`；OTA 走设备 HTTP `/ota` | 🟡 亮度/翻页指令 ⏳ |
+| P-05 控制 | `refresh_rect`；`{"type":"cmd","name":"touch_cal"}`；OTA 走设备 HTTP `/ota` | 🟡 触摸校准已用；亮度/翻页指令 ⏳ |
 | P-06 发现 | — | ⏳ |
-| P-07 版本化 | hello `proto:1` / `fw: v0.2.0` | 🟡 版本显示；不兼容拒绝 ⏳ |
+| P-07 版本化 | hello `proto:1` / `fw: v0.2.1` | 🟡 版本显示；不兼容拒绝 ⏳ |
 
 ## 5. 协议与 API 速查
 
@@ -213,7 +223,7 @@ deskcast/
 设备 → 主机：
 
 ```json
-{"type":"hello","proto":1,"fw":"v0.2.0","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
+{"type":"hello","proto":1,"fw":"v0.2.1","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
 {"type":"status","heap":239000,"rssi":-30,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -225,6 +235,7 @@ deskcast/
 ```json
 {"type":"hello_ack","proto":1,"tile":16,"fps":10}
 {"type":"notify","id":"4d70aeb2","app":"DeskCast","title":"测试通知","body":"…","priority":"high","sound":"ding","ttl":4000}
+{"type":"cmd","name":"touch_cal"}
 ```
 
 二进制瓦片帧（小端）：
@@ -248,13 +259,14 @@ count × { u16 tile_index | u8[512] RGB565 }      // tile_index = row*30 + col
 | POST | `/api/notify` | `{title,body,app,priority,sound,ttl}` |
 | GET | `/api/notifications` | 通知历史（最近 50） |
 | GET | `/api/logs` | 内存日志（最近 200） |
+| POST | `/api/device/calibrate` | 下发 `{"type":"cmd","name":"touch_cal"}`，设备进入 4 点触摸校准 |
 | POST | `/api/ota` | 原始二进制固件 body → 转发设备 `POST http://<ip>/ota` |
 
 ### 5.3 设备 HTTP（STA 局域网）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/` | `{"device":"DeskCast","fw":"v0.2.0"}` |
+| GET | `/` | `{"device":"DeskCast","fw":"v0.2.1"}` |
 | POST | `/ota` | multipart 固件上传（Update → 重启） |
 
 配网门户（仅 SoftAP 激活时 `192.168.4.1`）：`GET /`、`/scan`、`/config`、`/status`、`POST /save`。
@@ -289,17 +301,17 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 通知：`notify` JSON → 串口 `toast shown` → 超时 `toast dismissed (timeout)` → 主机收到 `notify_ack` 与 `refresh_rect (0,0,480,96) -> 180 块`。
 - 配网：另一台 Linux 连入 `DeskCast-XXXX` 拿 192.168.4.2；`/config`、`/scan`（24 个网络）、`/status` 正常；`POST /save` 后 `[PORTAL] WiFi OK` → `[PORTAL] AP closed` → `WS connected`，主机收到 hello。
 - OTA：`POST /api/ota`（1,352,464B）→ 设备 `[OTA] received ... upload ok, restarting` → 重启后 hello `fw=v0.2.1-ota`，主机自动重连。
+- 触摸（v0.2.1）：Web 触发「触摸校准」→ 主机日志 `指令 touch_cal -> 1 台设备` → 屏幕点完 4 点 → 设备请求全屏刷新（`refresh_rect (0,0,480,320) -> 600 块`）；复位后串口 `[TOUCH] calibration loaded from NVS`，3s 内重连 WS，说明校准参数已写入 NVS 并在重启后加载。
 - Linux 通知监听：`dbus-run-session` 私人总线上假 `org.freedesktop.Notifications` 服务 `Notify("TestApp","测试标题","测试正文")` → agent 收到通知。
 - 打包/服务：`dist/deskcast-host --no-tray --port 8099` 启动，`/api/status` 返回 `0.2.0`，`/` 返回控制台页面。
-- 单测：`pytest -q host/tests/test_deskcast.py` → **11 passed**。
+- 单测：`pytest -q host/tests/test_deskcast.py` → **11 passed**（含 `/api/device/calibrate`）。
 - 踩坑：portal 毫秒计时下溢（改用 `millis() - ts`）；同步 `scanNetworks()` 阻塞门户（改异步+缓存）；Links2004 客户端心跳 ~3s 掉线（去心跳）；`deviceHttp` 忘记 `handleClient()`（已补）；PlatformIO 9.x 工具链过大（固定 6.13.0）；串口被其他程序占用。
 
-## 8. 已知限制 / 未纳入 v0.2.0
+## 8. 已知限制 / 未纳入 v0.2.1
 
 | 项 | 说明 |
 |---|---|
 | 提示音（D-05） | 喇叭模块未接、型号未确认；`sound` 字段已预留 |
-| 触摸（D-08） | XPT2046 未接线，未实现驱动/交互 |
 | 窗口遮挡抓取 | 当前按窗口几何 + mss 抓屏，窗口被遮挡时显示上层内容；Windows WGC（pywgc）抗遮挡与 Wayland portal 未做 |
 | Windows 实机验证 | 代码路径已写（pywin32 列窗、mss、托盘、PyInstaller），本机为 Linux，由 GitHub Actions Windows runner 构建；未在真实 Windows 桌面联调 |
 | Windows 系统通知 | MSIX + `userNotificationListener` 受限能力方案未做（API/CLI/Linux D-Bus 可用） |
@@ -311,7 +323,7 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 
 ## 9. 后续计划
 
-1. 喇叭/触摸硬件接入后补提示音与触摸交互；
+1. 喇叭硬件接入后补提示音；
 2. Windows 实机联调（pywin32 窗口抓取、托盘、打包 exe）、可选 WGC 抗遮挡；
 3. Wayland portal 抓屏、Windows MSIX 系统通知；
 4. token 鉴权、UDP/mDNS 发现、多设备切换 UI、设置页、24h 稳定性测试。
@@ -322,4 +334,4 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - 公开仓库不提交：私有笔记、`include/secrets.h`、`.venv`、`.pio`、`host/build|dist`、日志、`esp32-probe/` 本机备份（见 `.gitignore`）。
 - 命名：目录/文件用功能语义名（`tft_bringup`、`deskcast_device`、`deskcast_host`）。
 - Python 导入：全部放文件顶部，使用包名绝对导入（`from deskcast_host.tiles import ...`）。
-- 注释：协议字段、瓦片/浮层/配网/OTA 关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。
+- 注释：协议字段、瓦片/浮层/触摸/配网/OTA 关键流程均有注释；功能变化同步更新本文与 `requirements.md`、`development.md`、`CHANGELOG.md`。

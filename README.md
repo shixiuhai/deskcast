@@ -8,13 +8,14 @@ ESP32 + 3.5" 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通知*
 ## 当前已实现（2027-01-01）
 
 - **瓦片投影**：主机抓屏 → 16×16 RGB565 差分 → WebSocket 二进制帧 → ESP32 `pushImage` 直写（无整帧缓冲）；静止零流量，keyframe 600 块。
-- **Web 控制台** `:8098`：设备状态（IP/RSSI/heap/帧率/带宽）、当前输出预览、显示器截图拖拽框选区域、源切换（测试画面 / 屏幕区域）、通知测试与历史、实时日志。
-- **通知**：`POST /api/notify` 与 CLI `notify` 子命令；设备端顶部 96px 中文浮层（LovyanGFX `efontCN_16`），超时或 BOOT 键关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
+- **Web 控制台** `:8098`：设备状态（IP/RSSI/heap/帧率/带宽）、当前输出预览、显示器截图拖拽框选区域、源切换（测试画面 / 屏幕区域 / 窗口）、通知测试与历史、实时日志、OTA 上传、触摸校准。
+- **通知**：`POST /api/notify` 与 CLI `notify` 子命令；设备端顶部 96px 中文浮层（LovyanGFX `efontCN_16`），超时、BOOT 键或点按屏幕关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
+- **触摸**（v0.2.1）：XPT2046 接独立 HSPI（D25/D26/D34/D33），4 点校准参数存 NVS；Web 控制台「触摸校准」或串口 `cal` 触发，点击屏幕关闭通知。
 - **测试画面源**：时钟 + 伪终端 + 色条 + 移动块，用于不发抓屏也能验证链路。
 - **AP 配网**：长按 BOOT 2.5s 开 SoftAP（`DeskCast-XXXX`），手机连上访问 `http://192.168.4.1` 选 2.4G WiFi + 填主机地址；保存 NVS，连上后自动关热点；连接失败只重试 STA，不自动开 AP。
 - **分区表**：自定义 4MB 分区（OTA 双 app 各 1.875MB），当前固件占 68.2%。
 - **抓屏源**：测试画面；显示器区域抓屏（`mss`，X11/Windows）；窗口列表 + 跟随抓屏（Linux X11 `xdotool`、Windows `pywin32`；Xvfb 实测）；Wayland portal 待实现。
-- **OTA**：Web 控制台选 `.bin` 上传 → 设备 `/ota`（Update 库写备用 app 分区）→ 自动重启；实测 v0.2.0→v0.2.1 成功。
+- **OTA**：Web 控制台选 `.bin` 上传 → 设备 `/ota`（Update 库写备用 app 分区）→ 自动重启；已用测试镜像实测通过。
 - **桌面集成**：Linux D-Bus 桌面通知监听（`--notify-listen`）；托盘模式（pystray，`--no-tray` 可关）；PyInstaller 单文件（`scripts/build_linux.sh` 已构建验证，Windows 用 `build_windows.ps1` / CI）。
 - **测试/CI**：`pytest` 11 项通过；GitHub Actions 构建固件 + 测试 + Linux/Windows 单文件。
 
@@ -62,7 +63,8 @@ curl -X POST http://127.0.0.1:8098/api/notify \
   -d '{"title":"测试通知","body":"中文正文","priority":"normal","sound":"ding"}'
 ```
 
-- 设备连上后：屏幕显示实时画面；通知从顶部弹出浮层，4–30s 自动消失或按 BOOT 键关闭。
+- 设备连上后：屏幕显示实时画面；通知从顶部弹出浮层，4–30s 自动消失，按 BOOT 键或点屏幕关闭。
+- 触摸不准时：Web 控制台点「触摸校准」（或串口发 `cal`），按屏幕提示依次点四个角点，点完自动保存。
 
 ## 目录
 
@@ -72,7 +74,7 @@ deskcast/
 ├── docs/                 需求 / 实现 / 开发指南 / 接线
 ├── firmware/
 │   ├── tft_bringup/      屏幕点亮与面板配置诊断（ILI9488/ST7796 × invert 轮换）
-│   └── deskcast_device/  ESP32 固件：WiFi + 瓦片渲染 + 通知浮层
+│   └── deskcast_device/  ESP32 固件：WiFi + 瓦片渲染 + 通知浮层 + 触摸 + 配网/OTA
 └── host/
     ├── deskcast_host/    Python 主机端（FastAPI + WebSocket + Web 控制台）
     │   └── web/index.html
@@ -87,8 +89,9 @@ deskcast/
 - [x] 窗口列表 + 选窗口跟随抓屏（Linux X11 xdotool / Windows pywin32）；WGC 抗遮挡与 Wayland portal 待做
 - [x] Linux 单文件托盘可执行（PyInstaller 已构建验证；Windows 由 CI/脚本打包）
 - [x] Linux D-Bus 通知监听（`--notify-listen`）
+- [x] XPT2046 触摸：4 点校准存 NVS、点按关闭通知（Web/串口触发）
 - [ ] Windows 实机联调、WGC 抗遮挡、Wayland portal、Windows MSIX 通知
-- [ ] 提示音（确认喇叭模块）、触摸、token、UDP 发现、24h 稳定性测试
+- [ ] 提示音（确认喇叭模块）、token、UDP 发现、24h 稳定性测试
 
 ## 公开仓库约定
 

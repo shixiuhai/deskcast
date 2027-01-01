@@ -138,6 +138,8 @@
       <input id="ota-file" type="file" accept=".bin">
       <button id="btn-ota">上传并升级</button>
       <span id="ota-msg" class="muted"></span>
+      <button id="btn-touch-cal" class="secondary">触摸校准</button>
+      <span id="cal-msg" class="muted"></span>
     </div>
   </section>
 
@@ -457,6 +459,16 @@ $('btn-ota').addEventListener('click', async () => {
     $('ota-msg').textContent = d.ok ? '升级成功，设备正在重启…' : ('升级失败：' + (d.response || d.detail || r.status));
   } catch (e) {
     $('ota-msg').textContent = '升级失败：' + e;
+  }
+});
+
+$('btn-touch-cal').addEventListener('click', async () => {
+  if (!confirm('让屏幕进入触摸校准？请在屏幕上依次点击 4 个角点。')) return;
+  try {
+    const r = await api('/api/device/calibrate', { method: 'POST' });
+    $('cal-msg').textContent = r.delivered ? '已发送：请在屏幕上依次点击 4 个角点' : '没有在线设备';
+  } catch (e) {
+    $('cal-msg').textContent = '发送失败：' + e;
   }
 });
 

@@ -29,7 +29,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.2.0"
+#define FW_VERSION "v0.2.1"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -40,6 +40,13 @@ static const int PIN_DC   = 16;
 static const int PIN_RST  = 17;
 static const int PIN_BL   = 32;
 static const int PIN_BOOT = 0;
+
+// XPT2046 resistive touch on its own HSPI bus (display keeps VSPI untouched).
+static const int PIN_T_CLK = 25;
+static const int PIN_T_DIN = 26;
+static const int PIN_T_DO  = 34;  // input-only GPIO, fine for MISO
+static const int PIN_T_CS  = 33;
+static const int PIN_T_IRQ = 35;  // input-only; active low; optional
 
 static const uint32_t SPI_WRITE_HZ = 27000000;
 static const int SCR_W = 480;
@@ -59,6 +66,7 @@ static const uint16_t COL_TOAST_MUTED  = 0x9CF3;
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ILI9488 _panel;
   lgfx::Bus_SPI _bus;
+  lgfx::Touch_XPT2046 _touch;
  public:
   LGFX() {
     {
@@ -94,6 +102,21 @@ class LGFX : public lgfx::LGFX_Device {
       cfg.bus_shared = true;
       _panel.config(cfg);
     }
+    {
+      // Touch is wired to free GPIOs on HSPI (not shared with the display bus).
+      auto cfg = _touch.config();
+      cfg.spi_host = HSPI_HOST;
+      cfg.freq = 1000000;
+      cfg.pin_sclk = PIN_T_CLK;
+      cfg.pin_mosi = PIN_T_DIN;
+      cfg.pin_miso = PIN_T_DO;
+      cfg.pin_cs = PIN_T_CS;
+      cfg.pin_int = PIN_T_IRQ;
+      cfg.bus_shared = false;
+      cfg.offset_rotation = 0;
+      _touch.config(cfg);
+      _panel.setTouch(&_touch);
+    }
     setPanel(&_panel);
   }
 };
@@ -108,6 +131,7 @@ static volatile uint16_t lastSeq = 0;
 static volatile bool wsConnected = false;
 static bool wsStarted = false;
 static unsigned long lastStatusMs = 0;
+static volatile bool requestTouchCalibration = false;
 
 // --- persistent config (NVS namespace "deskcast") ---
 struct Config {
@@ -583,6 +607,44 @@ static void dismissToast(const char *action) {
   Serial.printf("[DEV] toast dismissed (%s)\n", action);
 }
 
+// ============================================================ touch
+// Calibration: LovyanGFX draws 4 corner markers; tap them in order. The 8
+// uint16 values are stored in NVS ("deskcast"/"tcal") and restored on boot.
+static void loadTouchCalibration() {
+  uint16_t params[8] = {0};
+  prefs.begin("deskcast", true);
+  size_t len = prefs.getBytes("tcal", params, sizeof(params));
+  prefs.end();
+  if (len == sizeof(params)) {
+    lcd.setTouchCalibrate(params);
+    Serial.println("[TOUCH] calibration loaded from NVS");
+  } else {
+    Serial.println("[TOUCH] not calibrated yet (use Web '触摸校准' or serial 'cal')");
+  }
+}
+
+static void runTouchCalibration() {
+  uint16_t params[8] = {0};
+  Serial.println("[TOUCH] calibration start: tap the 4 markers");
+  lcd.fillScreen(TFT_BLACK);
+  lcd.setTextWrap(false);
+  lcd.setFont(&fonts::efontCN_16);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setCursor(8, 4);
+  lcd.print("触摸校准：依次点四个角点");
+  lcd.setCursor(8, 24);
+  lcd.print("按箭头提示点完自动保存");
+  lcd.calibrateTouch(params, TFT_WHITE, TFT_BLACK, 20);
+  prefs.begin("deskcast", false);
+  prefs.putBytes("tcal", params, sizeof(params));
+  prefs.end();
+  lcd.setTouchCalibrate(params);
+  Serial.printf("[TOUCH] calibration saved: %u %u %u %u %u %u %u %u\n",
+                params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
+  if (wsConnected) requestRefreshRect(0, 0, SCR_W, SCR_H);
+  else drawStatus("Touch OK", "calibrated");
+}
+
 // ============================================================ tiles / ws
 static void handleTiles(const uint8_t *p, size_t len) {
   if (len < 8 || p[0] != 0x01) return;
@@ -630,6 +692,10 @@ static void handleText(const uint8_t *payload, size_t length) {
     char ack[96];
     snprintf(ack, sizeof(ack), "{\"type\":\"notify_ack\",\"id\":\"%s\",\"action\":\"shown\"}", toastId);
     ws.sendTXT(ack);
+  } else if (!err && strcmp(doc["type"] | "", "cmd") == 0) {
+    const char *name = doc["name"] | "";
+    Serial.printf("[DEV] cmd %s\n", name);
+    if (strcmp(name, "touch_cal") == 0) requestTouchCalibration = true;
   } else {
     Serial.printf("[DEV] TEXT %.*s\n", (int)length, (char *)payload);
   }
@@ -670,6 +736,9 @@ static void handleSerialCommand(const String &cmd) {
     if (!portalActive) startPortal();
   } else if (cmd == "reboot") {
     ESP.restart();
+  } else if (cmd == "cal") {
+    requestTouchCalibration = true;
+    Serial.println("[TOUCH] calibration requested");
   } else if (cmd == "status") {
     Serial.printf("[DEV] status wifi=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u\n",
                   WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
@@ -692,6 +761,7 @@ void setup() {
   lcd.init();
   lcd.setRotation(1);
   lcd.setColorDepth(16);
+  loadTouchCalibration();
 
   // AP SSID suffix from MAC (last two bytes)
   uint64_t chipid = ESP.getEfuseMac();
@@ -776,6 +846,28 @@ void loop() {
 
   // --- device HTTP server (OTA) ---
   if (deviceHttpActive) deviceHttp.handleClient();
+
+  // --- touch calibration request (from Web console cmd or serial "cal") ---
+  if (requestTouchCalibration) {
+    requestTouchCalibration = false;
+    runTouchCalibration();
+  }
+
+  // --- touch input: tap dismisses an active toast ---
+  static bool touchDown = false;
+  static unsigned long lastTouchPollMs = 0;
+  if (!portalActive && now - lastTouchPollMs >= 30) {
+    lastTouchPollMs = now;
+    int32_t tx = 0, ty = 0;
+    bool pressed = lcd.getTouch(&tx, &ty) > 0;
+    if (pressed && !touchDown) {
+      touchDown = true;
+      Serial.printf("[TOUCH] tap x=%d y=%d\n", (int)tx, (int)ty);
+      if (toastActive) dismissToast("dismissed");
+    } else if (!pressed && touchDown) {
+      touchDown = false;
+    }
+  }
 
   // --- WiFi state / websocket ---
   static bool staWasUp = false;

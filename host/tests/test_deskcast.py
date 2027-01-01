@@ -192,6 +192,8 @@ def test_http_api():
         r = client.post("/api/source", json={"mode": "window"})
         assert r.status_code == 400
 
+        r = client.post("/api/device/calibrate")
+        assert r.status_code == 200 and r.json()["delivered"] == 0
         r = client.post("/api/ota", content=b"")
         assert r.status_code == 400
         r = client.post("/api/ota", content=b"1234")
