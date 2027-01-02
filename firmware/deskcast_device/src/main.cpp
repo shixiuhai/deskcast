@@ -41,7 +41,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.3.2"
+#define FW_VERSION "v0.3.3"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -137,6 +137,7 @@ struct Config {
   char host[40] = {0};
   uint16_t port = 8098;
   char name[24] = "DeskCast";
+  uint8_t rotation = 0;  // 0/90/180/270 度（横屏 480x320 / 竖屏 320x480）
 };
 static Config cfg;
 static Preferences prefs;
@@ -185,6 +186,7 @@ static void loadConfig() {
   String h = prefs.getString("host", "");
   uint16_t po = prefs.getUShort("port", 8098);
   String nm = prefs.getString("name", "");
+  uint8_t rot = prefs.getUChar("rotation", 0);
   prefs.end();
 
 #ifdef HAVE_SECRETS_DEFAULTS
@@ -196,6 +198,7 @@ static void loadConfig() {
   strlcpy(cfg.host, h.c_str(), sizeof(cfg.host));
   cfg.port = po ? po : 8098;
   if (nm.length()) strlcpy(cfg.name, nm.c_str(), sizeof(cfg.name));
+  cfg.rotation = (rot == 0 || rot == 90 || rot == 180 || rot == 270) ? rot : 0;
 }
 
 static void saveConfig(const String &ssid, const String &pass, const String &host,
@@ -223,6 +226,29 @@ static void saveHostConfig(const String &host, uint16_t port, const String &name
   strlcpy(cfg.host, host.c_str(), sizeof(cfg.host));
   cfg.port = port ? port : 8098;
   if (name.length()) strlcpy(cfg.name, name.c_str(), sizeof(cfg.name));
+}
+
+// --- 屏幕方向（rotation 角度 -> LovyanGFX rotation 索引；面板 320x480 物理分辨率）---
+static uint8_t rotationToHw(uint8_t deg) {
+  switch (deg) {
+    case 90:  return 2;
+    case 180: return 3;
+    case 270: return 0;
+    default:  return 1;  // 0 度 = 横屏 480x320
+  }
+}
+
+static void saveRotation(uint8_t deg) {
+  prefs.begin("deskcast", false);
+  prefs.putUChar("rotation", deg);
+  prefs.end();
+}
+
+static void applyRotation(uint8_t deg, bool persist) {
+  if (!(deg == 0 || deg == 90 || deg == 180 || deg == 270)) deg = 0;
+  cfg.rotation = deg;
+  lcd.setRotation(rotationToHw(deg));
+  if (persist) saveRotation(deg);
 }
 
 // ============================================================ setup portal
@@ -550,6 +576,9 @@ static void setupDeviceHttpRoutes() {
     doc["port"] = cfg.port;
     doc["ip"] = WiFi.localIP().toString();
     doc["ap"] = apSsid;
+    doc["rotation"] = cfg.rotation;
+    doc["w"] = lcd.width();
+    doc["h"] = lcd.height();
     String out;
     serializeJson(doc, out);
     deviceHttp.send(200, "application/json", out);
@@ -566,18 +595,45 @@ static void setupDeviceHttpRoutes() {
     }
     String host = String((const char *)(doc["host"] | ""));
     String name = String((const char *)(doc["name"] | ""));
-    int port = doc["port"].isNull() ? cfg.port : (int)doc["port"];
     host.trim();
     name.trim();
-    if (host.length() == 0 || host.length() >= (int)sizeof(cfg.host) || host.indexOf(' ') >= 0) {
+    bool hasHost = host.length() > 0;
+    bool hasPort = !doc["port"].isNull();
+    bool hasName = name.length() > 0;
+    bool hasRotation = !doc["rotation"].isNull();
+    if (!hasHost && !hasPort && !hasName && !hasRotation) {
+      deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"no fields\"}");
+      return;
+    }
+    if (hasHost && (host.length() >= (int)sizeof(cfg.host) || host.indexOf(' ') >= 0)) {
       deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid host\"}");
       return;
     }
+    if (hasRotation) {
+      int r = doc["rotation"].as<int>();
+      if (!(r == 0 || r == 90 || r == 180 || r == 270)) {
+        deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid rotation\"}");
+        return;
+      }
+    }
+    int port = hasPort ? (int)doc["port"] : (int)cfg.port;
     if (port <= 0 || port > 65535) port = 8098;
-    if (name.length() >= (int)sizeof(cfg.name)) name = name.substring(0, sizeof(cfg.name) - 1);
-    saveHostConfig(host, (uint16_t)port, name);
-    requestWsReconnect = true;
-    Serial.printf("[DEV] HTTP config saved host=%s:%u name=%s\n", cfg.host, cfg.port, cfg.name);
+    if (hasName && name.length() >= (int)sizeof(cfg.name)) name = name.substring(0, sizeof(cfg.name) - 1);
+    if (hasHost || hasPort || hasName) {
+      String newHost = hasHost ? host : String(cfg.host);
+      if (newHost.length() == 0 || newHost.length() >= (int)sizeof(cfg.host) || newHost.indexOf(' ') >= 0) {
+        deviceHttp.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid host\"}");
+        return;
+      }
+      String newName = hasName ? name : String(cfg.name);
+      saveHostConfig(newHost, (uint16_t)port, newName);
+      if (hasHost || hasPort) requestWsReconnect = true;
+      Serial.printf("[DEV] HTTP config saved host=%s:%u name=%s\n", cfg.host, cfg.port, cfg.name);
+    }
+    if (hasRotation) {
+      applyRotation((uint8_t)doc["rotation"].as<int>(), true);
+      Serial.printf("[DEV] HTTP rotation -> %u (lcd %dx%d)\n", (unsigned)cfg.rotation, (int)lcd.width(), (int)lcd.height());
+    }
     JsonDocument out;
     out["ok"] = true;
     out["device"] = "DeskCast";
@@ -585,6 +641,9 @@ static void setupDeviceHttpRoutes() {
     out["name"] = cfg.name;
     out["host"] = cfg.host;
     out["port"] = cfg.port;
+    out["rotation"] = cfg.rotation;
+    out["w"] = lcd.width();
+    out["h"] = lcd.height();
     String body;
     serializeJson(out, body);
     deviceHttp.send(200, "application/json", body);
@@ -763,15 +822,16 @@ static void showToast(const char *id, const char *app, const char *title,
   const uint16_t accent = high ? COL_TOAST_ACC_HI : COL_TOAST_ACCENT;
 
   lcd.setTextWrap(false);
-  lcd.fillRect(0, 0, SCR_W, TOAST_H, bg);
-  lcd.fillRect(0, TOAST_H - 2, SCR_W, 2, accent);
+  int sw = lcd.width();
+  lcd.fillRect(0, 0, sw, TOAST_H, bg);
+  lcd.fillRect(0, TOAST_H - 2, sw, 2, accent);
 
   lcd.setFont(&fonts::efontCN_16);
 
   lcd.setTextColor(COL_TOAST_MUTED, bg);
   lcd.setCursor(12, 4);
   lcd.print(toastApp);
-  lcd.setCursor(360, 4);
+  lcd.setCursor(sw - 120, 4);
   lcd.setTextColor(high ? accent : COL_TOAST_MUTED, bg);
   lcd.print(high ? "重要" : "通知");
 
@@ -779,7 +839,7 @@ static void showToast(const char *id, const char *app, const char *title,
   lcd.setTextColor(TFT_WHITE, bg);
   String tstr(toastTitle);
   size_t tp = 0;
-  String tline = takeLine(tstr, tp, 448);
+  String tline = takeLine(tstr, tp, sw - 32);
   if (tp < tstr.length()) tline += "...";
   lcd.setCursor(12, 24);
   lcd.print(tline);
@@ -790,7 +850,7 @@ static void showToast(const char *id, const char *app, const char *title,
   size_t bp = 0;
   lcd.setTextColor(0xDEDB, bg);
   for (int i = 0; i < 2 && bp < bstr.length(); i++) {
-    String bline = takeLine(bstr, bp, 456);
+    String bline = takeLine(bstr, bp, sw - 24);
     if (bline.length() == 0) break;
     lcd.setCursor(12, 46 + i * 20);
     lcd.print(bline);
@@ -809,7 +869,8 @@ static void dismissToast(const char *action) {
     char ack[96];
     snprintf(ack, sizeof(ack), "{\"type\":\"notify_ack\",\"id\":\"%s\",\"action\":\"%s\"}", toastId, action);
     ws.sendTXT(ack);
-    requestRefreshRect(0, 0, SCR_W, TOAST_H);
+    // 浮层期间可能跳过/暂存了整帧更新，关闭后要求主机整屏补发一次，避免残影
+    requestRefreshRect(0, 0, lcd.width(), lcd.height());
   }
   Serial.printf("[DEV] toast dismissed (%s)\n", action);
 }
@@ -822,6 +883,8 @@ static void handleTiles(const uint8_t *p, size_t len) {
   if (p[1] != 0) return;  // fmt 0 = RGB565
   uint16_t seq = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
   uint16_t cnt = (uint16_t)p[4] | ((uint16_t)p[5] << 8);
+  uint16_t cols = (uint16_t)(lcd.width() / TILE);
+  uint16_t rows = (uint16_t)(lcd.height() / TILE);
   size_t off = 8;
   int runRow = -1, runCol = -1, runLen = 0;
   lcd.startWrite();
@@ -829,12 +892,12 @@ static void handleTiles(const uint8_t *p, size_t len) {
     if (off + 2 + (size_t)TILE * TILE * 2 > len) break;
     uint16_t idx = (uint16_t)p[off] | ((uint16_t)p[off + 1] << 8);
     off += 2;
-    if (idx >= (uint16_t)(COLS * ROWS)) {
+    if (idx >= (uint16_t)(cols * rows)) {
       off += (size_t)TILE * TILE * 2;
       continue;
     }
-    int row = idx / COLS;
-    int col = idx % COLS;
+    int row = idx / cols;
+    int col = idx % cols;
     if (toastActive && row * TILE < TOAST_H) {
       off += (size_t)TILE * TILE * 2;
       rxTiles++;
@@ -892,7 +955,18 @@ static void handleTiles(const uint8_t *p, size_t len) {
 static void handleText(const uint8_t *payload, size_t length) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, (const char *)payload, length);
-  if (!err && strcmp(doc["type"] | "", "notify") == 0) {
+  const char *typ = doc["type"] | "";
+  bool rotationMsg = !err && (strcmp(typ, "hello_ack") == 0
+      || (strcmp(typ, "cmd") == 0 && strcmp(doc["name"] | "", "rotation") == 0));
+  if (rotationMsg && !doc["rotation"].isNull()) {
+    int r = doc["rotation"].as<int>();
+    if (r == 0 || r == 90 || r == 180 || r == 270) {
+      if (cfg.rotation != (uint8_t)r) {
+        applyRotation((uint8_t)r, true);
+        Serial.printf("[DEV] rotation -> %d (lcd %dx%d)\n", r, (int)lcd.width(), (int)lcd.height());
+      }
+    }
+  } else if (!err && strcmp(typ, "notify") == 0) {
     const char *id = doc["id"] | "";
     const char *app = doc["app"] | "DeskCast";
     const char *title = doc["title"] | "";
@@ -916,9 +990,10 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
     IPAddress ip = WiFi.localIP();
     char hello[220];
     snprintf(hello, sizeof(hello),
-             "{\"type\":\"hello\",\"proto\":1,\"fw\":\"" FW_VERSION "\",\"w\":%d,\"h\":%d,\"fmt\":\"rgb565\","
+             "{\"type\":\"hello\",\"proto\":1,\"fw\":\"" FW_VERSION "\",\"w\":%d,\"h\":%d,\"rotation\":%u,\"fmt\":\"rgb565\","
              "\"heap\":%u,\"rssi\":%d,\"ip\":\"%u.%u.%u.%u\"}",
-             SCR_W, SCR_H, (unsigned)ESP.getFreeHeap(), WiFi.RSSI(), ip[0], ip[1], ip[2], ip[3]);
+             (int)lcd.width(), (int)lcd.height(), (unsigned)cfg.rotation,
+             (unsigned)ESP.getFreeHeap(), WiFi.RSSI(), ip[0], ip[1], ip[2], ip[3]);
     ws.sendTXT(hello);
     Serial.printf("[DEV] WS connected hello=%s\n", hello);
   } else if (type == WStype_DISCONNECTED) {
@@ -931,10 +1006,15 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
       // Video mode: JPEG frame [0x03, fmt=0, u16 seq] + JPEG bytes (<= ~14.8 KB).
       if (!toastActive) {
         lcd.startWrite();
-        lcd.drawJpg(payload + 4, length - 4, 0, 0, SCR_W, SCR_H);
+        bool ok = lcd.drawJpg(payload + 4, length - 4, 0, 0,
+                              (int32_t)lcd.width(), (int32_t)lcd.height());
         lcd.endWrite();
         lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
         rxMsgs++;
+        if (!ok) {
+          Serial.println("[DEV] drawJpg failed -> request full refresh");
+          requestRefreshRect(0, 0, lcd.width(), lcd.height());
+        }
       }
     } else {
       handleTiles(payload, length);
@@ -978,7 +1058,6 @@ void setup() {
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   lcd.init();
-  lcd.setRotation(1);
   lcd.setColorDepth(16);
 
   // AP SSID suffix from MAC (last two bytes)
@@ -988,6 +1067,7 @@ void setup() {
   apSsid = ap;
 
   loadConfig();
+  applyRotation(cfg.rotation, false);
   drawStatus("WiFi...", cfg.ssid[0] ? cfg.ssid : "hold BOOT");
 
   if (cfg.ssid[0]) {

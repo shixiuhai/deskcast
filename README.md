@@ -11,7 +11,7 @@ ESP32 + 3.5 寸 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通�
 
 - Windows：`deskcast-host-windows-x64.exe`（单文件，双击运行，带控制台日志窗口 + 托盘）
 - Linux：`deskcast-host-linux-x64`（`chmod +x` 后运行）
-- 固件：`deskcast-vX.Y.Z-firmware-clean.bin`（不含任何 WiFi 凭据，可用 Web 控制台 OTA 或 `pio run -t upload` 烧录）
+- 固件：`deskcast-vX.Y.Z-firmware-clean.bin`（不含任何 WiFi 凭据；用 `pio run -t upload` 或脚本/设备 `/ota` 烧录，Web 控制台不提供固件上传）
 
 首次运行会在当前执行目录生成 `deskcast.json`，记录 ESP32 地址、帧率（fps）、编码模式等；迁移目录时带上它即可。
 
@@ -32,28 +32,29 @@ ESP32 + 3.5 寸 480×320 TFT（ILI9488）做的局域网「**窗口投影 + 通�
 
 > 主机端和 ESP32 必须在同一个局域网/子网（例如 `192.168.1.0/24`），路由器不要开 AP 客户端隔离。配网门户只在长按 BOOT 时开启，连接失败不会自动开热点（设备只会在后台每 10 秒重试已保存的 WiFi）。
 
-## 当前已实现（v0.3.4）
+## 当前已实现（v0.3.5）
 
 - **瓦片投影（清晰模式）**：主机抓屏 → 16×16 RGB565 差分 → WebSocket 二进制帧 → ESP32 固定行跨度暂存后按行紧凑合并宽 `pushImage` 直写（无整帧缓冲；v0.3.2 修复行距 bug 造成的错位/残影）；静止零流量，keyframe 600 块 / 40 条消息（约 309KB）。
-- **自动编码（默认）**：小变化只发 16×16 瓦片（静态文字 1:1 清晰）；一次变化 >90 块瓦片（滚动网页/翻页/视频）自动改发整帧 JPEG，整屏一次更新，**不再从上到下慢刷**。JPEG 质量优先：默认 q55，优先 ≤10KB，**质量下限 25**，WS 单帧硬上限 14.8KB；ESP32 用 `drawJpg` 解码。也可手动选「瓦片（最清晰）」或「视频（JPEG）」；SPI 默认 40MHz。
+- **自动编码（默认）**：小变化只发 16×16 瓦片（静态文字 1:1 清晰）；一次变化 >90 块瓦片（滚动网页/翻页/视频）自动改发整帧 JPEG，整屏一次更新，**不再从上到下慢刷**。JPEG 质量优先：默认 q55，优先 ≤14KB，质量下限 35，WS 单帧硬上限 14.8KB；ESP32 用 `drawJpg` 解码。也可手动选「瓦片（最清晰）」或「视频（JPEG）」；SPI 默认 40MHz。
+- **等比缩放与屏幕方向**：屏幕区域/窗口按长边等比缩放到当前画布，短边黑边居中（16:9 → 480×270，上下各 25px 黑边），不拉伸；支持 0°/90°/180°/270° 旋转（横屏 480×320 / 竖屏 320×480）和水平/垂直镜像，Web 控制台即时切换，主机 `deskcast.json` 与设备 NVS 双持久化。
 - **Web 控制台** `:8098`：
-  - 亮色 / 暗色主题切换，独立 **API 文档页** `/api-docs`（通知、投屏源、编码模式、设备连接、OTA、WebSocket/HTTP 协议、复制即用示例）
+  - 亮色 / 暗色主题切换，独立 **API 文档页** `/api-docs`（通知、投屏源、编码模式、屏幕方向、设备连接、WebSocket/HTTP 协议、复制即用示例）
   - 「设备与网络」：ESP32 地址、一键配置回连（`POST /api/device/connect`）、设备信息（名称/固件/IP/回连主机/配网热点名）、**重启设备**、BOOT 配网步骤、`deskcast.json` 路径
   - 显示器截图每 2 秒自动刷新（可拖拽框选区域）；窗口下拉随系统窗口刷新，选中窗口在截图上高亮并显示**每 2 秒刷新的窗口实时预览**
   - 投屏源切换（测试画面 / 屏幕区域 / 窗口）、FPS 预设（10/15/20/30）、视频模式开关；每个操作都有右下角 toast 成功/失败提示
-  - 通知测试与历史（Enter 发送）、日志（保留滚动位置/复制/刷新）、固件 OTA（拖拽、进度条、文件校验）
+  - 通知测试与历史（Enter 发送）、日志（保留滚动位置/复制/刷新）
   - 交互细节：窗口列表未变化不重建（不打断下拉）、按钮处理中禁用、区域拖拽支持触屏/Pointer Events、隐藏标签页暂停轮询
 - **Windows 窗口选择**：依赖 `pywin32`，枚举可见顶层窗口（过滤工具窗口、UWP 挂起窗口、最小化/过小窗口，使用 DWM 扩展边框和 DPI 感知坐标）；在 Web 控制台下拉选窗口 →「投此窗口」或选「窗口」→「应用投屏」，主机每帧按窗口当前位置抓屏并缩放到 480×320（窗口移动会跟随）。
 - **Linux 窗口选择**：X11 下用 `xdotool` 枚举/取窗口几何，mss 抓屏；Wayland 暂不支持（后续 portal）。
 - **通知**：`POST /api/notify`、CLI `notify` 子命令、Linux D-Bus 监听（`--notify-listen`）；设备顶部 96px 中文浮层（`efontCN_16`），超时或短按 BOOT 关闭，关闭后设备发 `refresh_rect`，主机自动补发被遮挡的 180 块瓦片。
 - **配网**：BOOT 长按 2.5s 开 `DeskCast-XXXX` 热点 + 192.168.4.1 响应式页面（扫描 2.4G 列表、密码显示/隐藏、手动 SSID、连接进度/结果提示）；NVS 持久化，连接成功才写入，失败保留旧配置。
-- **设备地址配置**：`POST /api/device/connect` 经设备 HTTP `POST /config` 推送主机地址；设备 `/config` 同时支持改名；`POST /reboot` 重启设备；OTA 走 `/api/ota` → 设备 `/ota`。
+- **设备地址与屏幕方向**：`POST /api/device/connect` 经设备 HTTP `POST /config` 推送主机地址；设备 `/config` 同时支持改名与 `rotation`；`POST /reboot` 重启设备；`POST /api/orientation` 设置 0/90/180/270° 旋转与水平/垂直镜像（横屏 480×320 / 竖屏 320×480），主机与设备 NVS 双持久化。
 - **桌面集成**：托盘（pystray，`--no-tray` 可关）；PyInstaller 单文件（Windows 由 CI 构建并嵌入 `assets/deskcast.ico` 应用图标，Linux 可用 `scripts/build_linux.sh`；Web 控制台/API 文档页同步使用 favicon 与托盘图标）。
-- **测试/CI**：`pytest` 16 项通过；GitHub Actions 构建固件 + pytest + Linux/Windows 单文件（Windows 构建前检查 `win32gui` 可用）。
+- **测试/CI**：`pytest` 20 项通过；GitHub Actions 构建固件 + pytest + Linux/Windows 单文件（Windows 构建前检查 `win32gui` 可用）。
 
 ### 已归档：触摸 UI
 
-v0.2.3 的 XPT2046 触摸驱动、4 点校准、屏上 WiFi 菜单/键盘/NTP 状态页已完整归档到 Git 分支 **`archive/touch-ui-v0.2.3`**（tag `v0.2.3`），当前 v0.3.2 精简固件已移除全部触摸代码和右上角「WiFi 设置」按钮。触摸硬件接线仍保留在 [docs/wiring.md](docs/wiring.md) 供以后重新启用参考。
+v0.2.3 的 XPT2046 触摸驱动、4 点校准、屏上 WiFi 菜单/键盘/NTP 状态页已完整归档到 Git 分支 **`archive/touch-ui-v0.2.3`**（tag `v0.2.3`），当前 v0.3.3 精简固件已移除全部触摸代码和右上角「WiFi 设置」按钮。触摸硬件接线仍保留在 [docs/wiring.md](docs/wiring.md) 供以后重新启用参考。
 
 ## 文档
 
@@ -120,12 +121,13 @@ deskcast/
 
 - [x] 自定义分区表（OTA 双 app 各 1.875MB）
 - [x] BOOT 触发 AP 配网门户（2.4G 扫描列表、密码显示、连接进度、成功页 IP、NVS 成功后写入/失败保留旧配置）
-- [x] OTA 固件上传（`/api/ota` → 设备 `/ota`）；自动回滚待做
+- [x] 设备 HTTP `/ota`（脚本烧录用；Web 控制台不再提供上传）；自动回滚待做
 - [x] 窗口列表 + 选窗口跟随抓屏（Linux X11 xdotool / Windows pywin32 + DWM/DPI）；窗口实时预览；WGC 抗遮挡与 Wayland portal 待做
 - [x] Windows / Linux 单文件可执行；Windows 依赖 `pywin32` 已纳入 requirements 与 CI 校验
 - [x] Linux D-Bus 通知监听（`--notify-listen`）
 - [x] Web 控制台亮/暗主题、API 文档页、设备信息/重启、操作 toast、截图与窗口预览自动刷新
-- [x] Web 控制台交互迭代（窗口列表稳定刷新、日志/OTA/通知/设备按钮状态、移动端表格与触屏框选）
+- [x] Web 控制台交互迭代（窗口列表稳定刷新、日志/通知/设备按钮状态、移动端表格与触屏框选、移除 Web OTA）
+- [x] 不同分辨率等比缩放（黑边 letterbox）；0/90/180/270° 旋转与水平/垂直镜像，横竖屏自动适配
 - [x] 瓦片行合并 + JPEG 视频模式
 - [ ] Windows 实机自动化联调、WGC 抗遮挡、Wayland portal、Windows MSIX 通知
 - [ ] 提示音（确认喇叭模块）、token、UDP 发现、24h 稳定性测试

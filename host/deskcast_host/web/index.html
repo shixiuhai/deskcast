@@ -62,6 +62,18 @@
         </ol>
       </div>
     </div>
+    <div class="row orientation-row">
+      <span class="field-label">屏幕方向</span>
+      <div class="seg-buttons" id="orientation-group" role="group" aria-label="屏幕旋转角度">
+        <button type="button" class="secondary mini" data-rotation="0">0°</button>
+        <button type="button" class="secondary mini" data-rotation="90">90°</button>
+        <button type="button" class="secondary mini" data-rotation="180">180°</button>
+        <button type="button" class="secondary mini" data-rotation="270">270°</button>
+      </div>
+      <label class="check"><input type="checkbox" id="mirror-h"> 水平镜像</label>
+      <label class="check"><input type="checkbox" id="mirror-v"> 垂直镜像</label>
+      <span id="orientation-state" class="muted" role="status" aria-live="polite">横屏 480×320 · 0°</span>
+    </div>
   </section>
 
   <section class="panel">
@@ -159,16 +171,6 @@
   </section>
 
   <section class="panel wide">
-    <h2>固件 OTA</h2>
-    <div class="row ota-row" id="ota-drop">
-      <input id="ota-file" type="file" accept=".bin,application/octet-stream">
-      <button id="btn-ota" type="button" disabled>上传并升级</button>
-      <span id="ota-msg" class="muted" role="status" aria-live="polite">选择 .bin 固件（也可以拖到这里）</span>
-    </div>
-    <div id="ota-progress" class="progress" hidden><span id="ota-bar"></span></div>
-  </section>
-
-  <section class="panel wide">
     <div class="h2-row">
       <h2>日志</h2>
       <div class="row" style="margin:0">
@@ -200,9 +202,9 @@ let previewBusy = false;
 let notifSig = '';
 let lastDevJson = '';
 let lastLogs = '';
-let otaFile = null;
-let otaBusy = false;
 let addrDirty = false;
+let orientInfo = { rotation: 0, mirror_h: false, mirror_v: false, width: 480, height: 320 };
+let orientBusy = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -289,6 +291,7 @@ async function refreshStatus() {
       if (document.activeElement !== $('encoding-mode')) $('encoding-mode').value = s.encoding.mode;
       $('encoding-mode').dataset.prev = s.encoding.mode;
     }
+    renderOrientation(s.orientation);
     renderNotifs(s.notifications || []);
   } catch (e) {
     pill('pill-device', '服务未连接', 'err');
@@ -716,6 +719,61 @@ $('encoding-mode').addEventListener('change', async () => {
   }
 });
 
+/* ------------------------------- 屏幕方向 / 翻转 ----------------------------- */
+function renderOrientation(info) {
+  if (!info) return;
+  orientInfo = info;
+  if (orientBusy) return;
+  document.querySelectorAll('#orientation-group [data-rotation]').forEach((b) => {
+    const on = Number(b.dataset.rotation) === Number(info.rotation);
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  $('mirror-h').checked = !!info.mirror_h;
+  $('mirror-v').checked = !!info.mirror_v;
+  const mode = info.width === 320 ? '竖屏' : '横屏';
+  const mirror = (info.mirror_h ? ' · 水平镜像' : '') + (info.mirror_v ? ' · 垂直镜像' : '');
+  $('orientation-state').textContent = `${mode} ${info.width}×${info.height} · ${info.rotation}°${mirror}`;
+}
+async function postOrientation(payload, btn) {
+  if (orientBusy) return;
+  orientBusy = true;
+  if (btn) setBusy(btn, true, '…');
+  document.querySelectorAll('#orientation-group button').forEach((b) => { if (b !== btn) b.disabled = true; });
+  $('mirror-h').disabled = true;
+  $('mirror-v').disabled = true;
+  try {
+    const r = await api('/api/orientation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    orientInfo = r.orientation;
+    const info = r.orientation;
+    const mode = info.width === 320 ? '竖屏' : '横屏';
+    let msg = `屏幕方向：${mode} ${info.width}×${info.height} · ${info.rotation}°`;
+    if (r.device_applied === false) msg += '（已保存，设备上线后同步）';
+    toast(msg, r.device_applied === false ? 'warn' : 'ok');
+    await refreshStatus();
+  } catch (e) {
+    toast('屏幕方向切换失败：' + e.message, 'err');
+    await refreshStatus();
+  } finally {
+    orientBusy = false;
+    if (btn) setBusy(btn, false);
+    document.querySelectorAll('#orientation-group button').forEach((b) => { b.disabled = false; });
+    $('mirror-h').disabled = false;
+    $('mirror-v').disabled = false;
+    renderOrientation(orientInfo);
+  }
+}
+document.querySelectorAll('#orientation-group [data-rotation]').forEach((btn) => {
+  btn.addEventListener('click', () => postOrientation({ rotation: Number(btn.dataset.rotation) }, btn));
+});
+['mirror-h', 'mirror-v'].forEach((id) => $(id).addEventListener('change', () => {
+  postOrientation({ mirror_h: $('mirror-h').checked, mirror_v: $('mirror-v').checked });
+}));
+
 /* ------------------------------- 通知测试与历史 ----------------------------- */
 $('btn-notify').addEventListener('click', async () => {
   const btn = $('btn-notify');
@@ -746,81 +804,6 @@ $('btn-notify').addEventListener('click', async () => {
   if (id === 'n-title' && !e.shiftKey) { e.preventDefault(); $('btn-notify').click(); }
   else if (e.ctrlKey || e.metaKey) { e.preventDefault(); $('btn-notify').click(); }
 }));
-
-/* ----------------------------------- 固件 OTA ----------------------------------- */
-function otaSizeLabel(f) { return `${f.name}（${Math.max(1, Math.round(f.size / 1024))} KB）`; }
-function updateOtaButton() { $('btn-ota').disabled = otaBusy || !otaFile; }
-function setOtaFile(f) {
-  otaFile = f || null;
-  if (otaFile && !/\.bin$/i.test(otaFile.name)) {
-    $('ota-msg').textContent = '只支持 .bin 固件：' + otaFile.name;
-    otaFile = null;
-  } else {
-    $('ota-msg').textContent = otaFile ? ('已选择：' + otaSizeLabel(otaFile)) : '选择 .bin 固件（也可以拖到这里）';
-  }
-  updateOtaButton();
-}
-$('ota-file').addEventListener('change', (e) => setOtaFile(e.target.files[0] || null));
-const otaDrop = $('ota-drop');
-['dragenter', 'dragover'].forEach(ev => otaDrop.addEventListener(ev, (e) => { e.preventDefault(); otaDrop.classList.add('dragover'); }));
-['dragleave', 'drop'].forEach(ev => otaDrop.addEventListener(ev, (e) => { e.preventDefault(); otaDrop.classList.remove('dragover'); }));
-otaDrop.addEventListener('drop', (e) => {
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (f) setOtaFile(f);
-});
-function uploadOta(file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/ota');
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
-    xhr.onerror = () => reject(new Error('网络错误'));
-    xhr.onload = () => {
-      let data = {};
-      try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
-      resolve({ status: xhr.status, data });
-    };
-    xhr.send(file);
-  });
-}
-$('btn-ota').addEventListener('click', async () => {
-  if (!otaFile) { toast('请选择固件 .bin 文件', 'err'); return; }
-  if (!/\.bin$/i.test(otaFile.name)) { toast('固件文件应为 .bin', 'err'); return; }
-  const f = otaFile;
-  if (!confirm(`确认上传固件 ${f.name}（${Math.round(f.size / 1024)} KB）并让设备升级重启？`)) return;
-  otaBusy = true;
-  const btn = $('btn-ota');
-  setBusy(btn, true, '上传中…');
-  $('ota-progress').hidden = false;
-  $('ota-bar').style.width = '0%';
-  $('ota-msg').textContent = '上传中…';
-  try {
-    const res = await uploadOta(f, (p) => {
-      const pct = Math.round(p * 100);
-      $('ota-bar').style.width = pct + '%';
-      $('ota-msg').textContent = pct >= 100 ? '上传完成，等待设备写入…' : `上传中 ${pct}%`;
-    });
-    const d = res.data || {};
-    if (res.status >= 200 && res.status < 300 && d.ok) {
-      $('ota-msg').textContent = '升级成功，设备正在重启…';
-      toast('固件升级成功，设备正在重启', 'ok');
-      otaFile = null;
-      $('ota-file').value = '';
-    } else {
-      const reason = d.response || d.detail || res.status;
-      $('ota-msg').textContent = '升级失败：' + reason;
-      toast('固件升级失败：' + reason, 'err');
-    }
-  } catch (e) {
-    $('ota-msg').textContent = '升级失败：' + e.message;
-    toast('固件升级失败：' + e.message, 'err');
-  } finally {
-    otaBusy = false;
-    setBusy(btn, false);
-    updateOtaButton();
-    $('ota-progress').hidden = true;
-  }
-});
 
 /* ------------------------------ 设备与网络（设备信息/重启/BOOT 配网引导） --------------------------- */
 function renderDeviceInfo(info, err) {

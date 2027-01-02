@@ -138,6 +138,19 @@ def create_app(agent: Agent) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         return {"ok": True, "status": status}
 
+    @app.post("/api/orientation")
+    async def api_orientation(request: Request) -> dict:
+        """屏幕旋转/翻转：rotation=0/90/180/270，mirror_h/mirror_v 可选。"""
+        data = await request.json()
+        try:
+            return await agent.set_orientation(
+                rotation=data.get("rotation"),
+                mirror_h=data.get("mirror_h"),
+                mirror_v=data.get("mirror_v"),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     @app.post("/api/encoding")
     async def api_encoding(request: Request) -> dict:
         data = await request.json()
@@ -193,20 +206,6 @@ def create_app(agent: Agent) -> FastAPI:
             return await agent.reboot_device()
         except RuntimeError as e:
             raise HTTPException(status_code=502, detail=str(e))
-
-    @app.post("/api/ota")
-    async def api_ota(request: Request) -> dict:
-        """Upload a firmware image (raw body) and forward it to the device /ota."""
-        data = await request.body()
-        if not data:
-            raise HTTPException(status_code=400, detail="empty firmware")
-        if len(data) > 3 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="firmware too large")
-        try:
-            result = await agent.flash_firmware(data)
-        except (RuntimeError, ValueError) as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        return {"ok": bool(result.get("ok")), **result}
 
     @app.get("/api/notifications")
     async def api_notifications() -> dict:

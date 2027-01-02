@@ -425,11 +425,6 @@ button.mini { padding: 4px 8px; font-size: 12px; }
 /* -------------------------- UI iteration: polish / feedback ------------------ */
 .win-status { margin: 2px 0 4px; }
 .region-hint-row { margin-top: 0; }
-.ota-row { border: 1px dashed var(--border); border-radius: 8px; padding: 9px 10px; transition: border-color .12s, background .12s; }
-.ota-row.dragover { border-color: var(--accent); background: var(--nav-active-bg); }
-.progress { height: 6px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); overflow: hidden; margin-top: 6px; }
-.progress[hidden] { display: none; }
-.progress > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .15s ease-out; }
 @media (max-width: 720px) {
   .table-wrap table.api { min-width: 560px; }
 }
@@ -443,3 +438,12 @@ button.mini { padding: 4px 8px; font-size: 12px; }
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
 }
+
+/* -------------------------- screen orientation controls -------------------- */
+.orientation-row { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.field-label { font-size: 12px; color: var(--muted); }
+.seg-buttons { display: inline-flex; gap: 4px; }
+.seg-buttons button { padding: 4px 9px; }
+.seg-buttons button.active { background: var(--btn-bg); border-color: var(--btn-border); color: var(--btn-text); font-weight: 600; }
+label.check { color: var(--text); gap: 5px; }
+input[type=checkbox] { accent-color: var(--accent); }

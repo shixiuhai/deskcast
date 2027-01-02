@@ -22,6 +22,7 @@ from deskcast_host.sources import (
     PatternSource,
     SourceError,
     WindowSource,
+    fit_to_canvas,
     list_monitors,
 )
 from deskcast_host.tiles import (
@@ -317,10 +318,7 @@ def test_http_api(tmp_path):
         assert r.status_code == 400
         r = client.post("/api/device/connect", json={"address": ""})
         assert r.status_code == 400
-        r = client.post("/api/ota", content=b"")
-        assert r.status_code == 400
-        r = client.post("/api/ota", content=b"1234")
-        assert r.status_code == 400  # no device online
+        assert "ota-drop" not in client.get("/").text  # 固件烧录走脚本，不在 Web 控制台
 
         assert "logs" in client.get("/api/logs").json()
         assert "windows" in client.get("/api/windows").json()
@@ -332,22 +330,109 @@ def test_http_api(tmp_path):
         assert r.status_code == 503
 
 
+def test_portrait_tile_grid_helpers():
+    """Portrait 320x480 is a 20x30 tile grid; same 600 tiles but 60 keyframe messages."""
+    frame = np.zeros((480, 320), dtype=np.uint16)
+    assert len(tile_diff(None, frame)) == 600
+    batches = pack_tiles(list(range(600)), cols=20, rows=30)
+    assert len(batches) == 60
+    assert all(1 <= len(b) <= MAX_TILES_PER_MSG for b in batches)
+    for b in batches:
+        rows = {i // 20 for i in b}
+        cols = [i % 20 for i in b]
+        assert len(rows) == 1 and cols == list(range(cols[0], cols[0] + len(cols)))
+    assert rect_tiles(0, 0, 320, 96, cols=20, rows=30) == list(range(120))
+    msg = build_msg(frame, [0, 599], 7)
+    assert len(msg) == 8 + 2 * (2 + TILE * TILE * 2)
+
+
+def test_orientation_landscape_portrait_mirror_persist(tmp_path):
+    settings = tmp_path / "deskcast.json"
+    agent = Agent(fps=10, settings_path=settings)
+    assert agent.orientation_info() == {
+        "rotation": 0, "mirror_h": False, "mirror_v": False, "width": 480, "height": 320,
+    }
+    res = asyncio.run(agent.set_orientation(rotation=90))
+    assert res["ok"] and res["orientation"]["width"] == 320 and res["orientation"]["height"] == 480
+    assert agent.source.grab().size == (320, 480)
+    res = asyncio.run(agent.set_orientation(mirror_h=True, mirror_v=True))
+    assert res["orientation"]["mirror_h"] and res["orientation"]["mirror_v"]
+    res = asyncio.run(agent.set_orientation(rotation=180))
+    assert res["orientation"]["width"] == 480 and res["orientation"]["height"] == 320
+    assert agent.source.grab().size == (480, 320)
+    with pytest.raises(ValueError):
+        asyncio.run(agent.set_orientation(rotation=45))
+    # 持久化：重新加载后沿用方向/镜像设置
+    reloaded = Agent(fps=10, settings_path=settings)
+    assert reloaded.orientation_info() == {
+        "rotation": 180, "mirror_h": True, "mirror_v": True, "width": 480, "height": 320,
+    }
+
+
+def test_http_orientation_api(tmp_path):
+    agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
+    app = create_app(agent)
+    with TestClient(app) as client:
+        r = client.post("/api/orientation", json={"rotation": 90})
+        assert r.status_code == 200 and r.json()["orientation"]["width"] == 320
+        st = client.get("/api/status").json()
+        assert st["orientation"]["rotation"] == 90 and st["orientation"]["height"] == 480
+        r = client.post("/api/orientation", json={"rotation": 270, "mirror_h": True})
+        assert r.status_code == 200 and r.json()["orientation"]["rotation"] == 270
+        assert r.json()["orientation"]["mirror_h"] is True
+        r = client.post("/api/orientation", json={"rotation": 45})
+        assert r.status_code == 400
+        r = client.post("/api/orientation", json={"rotation": 0, "mirror_h": False, "mirror_v": False})
+        assert r.status_code == 200 and r.json()["orientation"]["width"] == 480
+
+
 def test_web_ui_iteration_markers(tmp_path):
     """v0.3.4 UI iteration: stable window refresh, logs/OTA feedback, pointer region selection."""
     agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
     app = create_app(agent)
     with TestClient(app) as client:
         page = client.get("/").text
-        for marker in ("win-status", "btn-region-reset", "ota-drop", "ota-progress",
-                       "btn-log-copy", "pointerdown", "setBusy", "document.hidden"):
+        for marker in ("win-status", "btn-region-reset", "orientation-group", "mirror-h",
+                       "mirror-v", "btn-log-copy", "pointerdown", "setBusy", "document.hidden"):
             assert marker in page
+        assert "ota-drop" not in page and "ota-progress" not in page
         api = client.get("/api-docs").text
         assert "table-wrap" in api and "IntersectionObserver" in api
         css = client.get("/style.css").text
-        assert ".table-wrap" in css and ".progress" in css and "touch-action: none" in css
+        assert ".table-wrap" in css and "touch-action: none" in css and ".seg-buttons" in css
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Linux/X11 source test")
+def test_fit_to_canvas_preserves_aspect_ratio():
+    """16:9 / 9:16 / 4:3 sources are letterboxed instead of stretched."""
+    landscape = Image.new("RGB", (1920, 1080), (200, 40, 40))
+    out = fit_to_canvas(landscape, 480, 320)
+    assert out.size == (480, 320)
+    assert out.getpixel((240, 0)) == (0, 0, 0)
+    assert out.getpixel((240, 24)) == (0, 0, 0)
+    assert out.getpixel((240, 25)) == (200, 40, 40)
+    assert out.getpixel((240, 294)) == (200, 40, 40)
+    assert out.getpixel((240, 295)) == (0, 0, 0)
+
+    portrait = Image.new("RGB", (1080, 1920), (30, 120, 220))
+    out = fit_to_canvas(portrait, 480, 320)
+    assert out.size == (480, 320)
+    assert out.getpixel((149, 160)) == (0, 0, 0)
+    assert out.getpixel((150, 160)) == (30, 120, 220)
+    assert out.getpixel((329, 160)) == (30, 120, 220)
+    assert out.getpixel((330, 160)) == (0, 0, 0)
+
+    four_three = Image.new("RGB", (640, 480), (40, 160, 80))
+    out = fit_to_canvas(four_three, 480, 320)
+    assert out.size == (480, 320)
+    assert out.getpixel((25, 160)) == (0, 0, 0)
+    assert out.getpixel((26, 160)) == (40, 160, 80)
+    assert out.getpixel((452, 160)) == (40, 160, 80)
+
+    exact = Image.new("RGB", (480, 320), (1, 2, 3))
+    assert fit_to_canvas(exact, 480, 320).getpixel((0, 0)) == (1, 2, 3)
+
+
 def test_window_source_missing_window():
     src = WindowSource("999999999", "missing")
     with pytest.raises(SourceError):

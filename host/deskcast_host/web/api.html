@@ -25,10 +25,10 @@
     <a href="#overview">概览</a>
     <a href="#notify">通知推送</a>
     <a href="#source">投屏源</a>
+    <a href="#orientation">屏幕方向</a>
     <a href="#device-connect">设备连接</a>
     <a href="#device">设备控制</a>
     <a href="#status">状态与日志</a>
-    <a href="#ota">OTA 固件</a>
     <a href="#ws-protocol">WebSocket 协议</a>
     <a href="#device-http">设备 HTTP 接口</a>
     <a href="#examples">调用示例</a>
@@ -45,11 +45,11 @@
         <tr><td>GET</td><td><code class="inline">/api/notifications</code></td><td>最近 50 条通知历史</td></tr>
         <tr><td>POST</td><td><code class="inline">/api/source</code></td><td><a href="#source">切换投屏源</a></td></tr>
         <tr><td>POST</td><td><code class="inline">/api/encoding</code></td><td>切换 auto / tiles / jpeg 编码模式</td></tr>
+        <tr><td>POST</td><td><code class="inline">/api/orientation</code></td><td>设置屏幕旋转（0/90/180/270）与水平/垂直镜像</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/monitors</code> · <code class="inline">/api/windows</code></td><td>枚举显示器 / 窗口</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/screenshot</code> · <code class="inline">/api/preview</code></td><td>显示器截图 / 480×320 输出预览</td></tr>
         <tr><td>POST</td><td><code class="inline">/api/device/connect</code></td><td><a href="#device-connect">配置 ESP32 回连地址</a></td></tr>
         <tr><td>GET / POST</td><td><code class="inline">/api/device/info</code> · <code class="inline">/api/device/reboot</code></td><td>读取设备信息 / 重启设备</td></tr>
-        <tr><td>POST</td><td><code class="inline">/api/ota</code></td><td>上传固件并转发到设备 /ota</td></tr>
         <tr><td>GET</td><td><code class="inline">/api/status</code> · <code class="inline">/api/logs</code> · <code class="inline">/api/settings</code></td><td>状态 / 日志 / 设置</td></tr>
       </table>
     </section>
@@ -142,6 +142,25 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       </table>
     </section>
 
+    <section id="orientation">
+      <h2>屏幕方向 / 翻转</h2>
+      <div class="endpoint"><span class="method post">POST</span><span>/api/orientation</span></div>
+      <p>设置屏幕旋转角度和水平/垂直镜像。0°、180° 为横屏 480×320，90°、270° 为竖屏 320×480。主机保存到 <code class="inline">deskcast.json</code>；设备在线时通过设备 HTTP <code class="inline">POST /config</code> 即时下发并写入 NVS，设备重启后保持。</p>
+      <table class="api">
+        <tr><th>字段</th><th>类型</th><th>说明</th></tr>
+        <tr><td><code class="inline">rotation</code></td><td>int</td><td>0 / 90 / 180 / 270（度）</td></tr>
+        <tr><td><code class="inline">mirror_h</code></td><td>bool</td><td>水平镜像，可省略</td></tr>
+        <tr><td><code class="inline">mirror_v</code></td><td>bool</td><td>垂直镜像，可省略</td></tr>
+      </table>
+      <div class="code-wrap">
+        <button class="copy-btn" type="button">复制</button>
+        <pre class="code">curl -X POST http://127.0.0.1:8098/api/orientation \
+  -H 'Content-Type: application/json' \
+  -d '{"rotation":90,"mirror_h":false,"mirror_v":false}'</pre>
+      </div>
+      <p>响应里的 <code class="inline">device_applied=false</code> 表示主机已保存，但设备当前离线；下次设备连接时主机会在 <code class="inline">hello_ack</code> 里自动下发 rotation。</p>
+    </section>
+
     <section id="device-connect">
       <h2>设备连接</h2>
       <div class="endpoint"><span class="method post">POST</span><span>/api/device/connect</span></div>
@@ -160,7 +179,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
   "address": "192.168.1.50",
   "host": "192.168.1.20",
   "port": 8098,
-  "device": {"ok": true, "device": "DeskCast", "fw": "v0.3.2", "name": "DeskCast", "host": "192.168.1.20", "port": 8098}
+  "device": {"ok": true, "device": "DeskCast", "fw": "v0.3.3", "name": "DeskCast", "host": "192.168.1.20", "port": 8098}
 }</pre>
       </div>
       <p>地址可以只写 IP（<code class="inline">192.168.1.50</code>）或 <code class="inline">主机:端口</code>（设备 HTTP 端口，默认 80）。连接失败（设备不在线/不在同一网段/超时）返回 HTTP 502；地址格式错误返回 400。成功后会保存到用户配置目录，下次启动控制台自动填入。</p>
@@ -179,10 +198,10 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{
-  "version": "0.3.4",
+  "version": "0.3.5",
   "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
              "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
-  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.2",
+  "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.3",
                "rssi": -35, "heap": 234896, "fps": 10, "tiles_s": 12, "bytes_s": 6144, "online_s": 42.1}],
   "notifications": [],
   "settings": {"device_address": "192.168.1.50", "listen_port": 8098}
@@ -194,26 +213,13 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <p>通知历史（最近 50 条）：<code class="inline">{"notifications":[...]}</code>。</p>
     </section>
 
-    <section id="ota">
-      <h2>OTA 固件</h2>
-      <div class="endpoint"><span class="method post">POST</span><span>/api/ota</span></div>
-      <p>请求体是原始固件二进制（<code class="inline">Content-Type: application/octet-stream</code>），上限 3 MB。主机把固件以 multipart 转发到设备 <code class="inline">POST http://&lt;device-ip&gt;/ota</code>（优先在线设备 IP，否则用已配置的 ESP32 地址），设备写入备用 OTA 分区后自动重启。</p>
-      <div class="code-wrap">
-        <button class="copy-btn" type="button">复制</button>
-        <pre class="code">curl -X POST http://127.0.0.1:8098/api/ota \
-  -H 'Content-Type: application/octet-stream' \
-  --data-binary @firmware.bin</pre>
-      </div>
-      <p>响应示例：<code class="inline">{"ok":true,"status":200,"response":"{\"ok\":true}","bytes":1358352}</code>。空请求体返回 400；超过 3 MB 返回 413；无在线设备且未配置设备地址时返回 400。</p>
-    </section>
-
     <section id="ws-protocol">
       <h2>WebSocket 协议（设备 ↔ 主机）</h2>
       <div class="endpoint"><span class="method ws">WS</span><span>/ws/device</span></div>
       <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片。设备 → 主机：</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
-        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.2","w":480,"h":320,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
+        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.3","w":480,"h":320,"rotation":0,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
 {"type":"status","heap":238000,"rssi":-25,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -242,7 +248,7 @@ count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col<
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
         <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.2"}</code></td></tr>
         <tr><td>GET</td><td><code class="inline">/config</code></td><td>名称、固件、主机地址/端口、设备 IP、配网热点名（<code class="inline">ap</code>）</td></tr>
-        <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098,"name":"DeskCast"}</code>（<code class="inline">name</code> 可选），保存 NVS 并立即重连 WebSocket</td></tr>
+        <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098,"name":"DeskCast"}</code>（<code class="inline">name</code>、<code class="inline">rotation</code> 可选；rotation 为 0/90/180/270），保存 NVS；修改 host/port 会立即重连 WebSocket</td></tr>
         <tr><td>POST</td><td><code class="inline">/reboot</code></td><td>返回 <code class="inline">{"ok":true}</code> 后约 200ms 重启设备</td></tr>
         <tr><td>POST</td><td><code class="inline">/ota</code></td><td>multipart 固件上传（字段 <code class="inline">firmware</code>），成功后重启</td></tr>
       </table>

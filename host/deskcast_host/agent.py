@@ -20,12 +20,20 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from deskcast_host import __version__
 from deskcast_host.settings import default_settings_path, load_settings, save_settings
 from deskcast_host.sources import PatternSource, RegionSource, WindowSource
-from deskcast_host.tiles import ALL_TILES, MAX_TILES_PER_MSG, TILE, build_msg, pack_tiles, rect_tiles, tile_diff, to565
+from deskcast_host.tiles import MAX_TILES_PER_MSG, TILE, build_msg, pack_tiles, rect_tiles, tile_diff, to565
+
+VALID_ROTATIONS = (0, 90, 180, 270)
+
+
+def canvas_size_for_rotation(rotation: int) -> tuple[int, int]:
+    """Logical canvas size: landscape 480x320 for 0/180, portrait 320x480 for 90/270."""
+    return (320, 480) if int(rotation) in (90, 270) else (480, 320)
+
 
 
 class RingLog:
@@ -64,6 +72,7 @@ class DeviceSession:
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sender_task: asyncio.Task | None = None
     force_tiles: set[int] = field(default_factory=set)
+    reset_sent: bool = False
 
 
 class Agent:
@@ -80,11 +89,16 @@ class Agent:
         self.fps = max(1, min(30, int(fps)))
         self._settings["fps"] = self.fps
         self.device_address = str(self._settings.get("device_address") or "")
+        rot = int(self._settings.get("rotation") or 0)
+        self.rotation = rot if rot in VALID_ROTATIONS else 0
+        self.mirror_h = bool(self._settings.get("mirror_h", False))
+        self.mirror_v = bool(self._settings.get("mirror_v", False))
+        self.canvas_w, self.canvas_h = canvas_size_for_rotation(self.rotation)
         self.log = RingLog()
         self.source_mode = "pattern"
         self.region = {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320}
         self.window = {"id": "", "title": ""}
-        self.source: object = PatternSource()
+        self.source: object = PatternSource(self.canvas_w, self.canvas_h)
         self.source_error: str | None = None
         self.latest_img: Image.Image | None = None
         self.latest565 = None
@@ -106,6 +120,10 @@ class Agent:
             t0 = time.time()
             try:
                 img = self.source.grab()  # type: ignore[attr-defined]
+                if self.mirror_h:
+                    img = ImageOps.mirror(img)
+                if self.mirror_v:
+                    img = ImageOps.flip(img)
                 arr = to565(img)
                 self.latest_img = img
                 self.latest565 = arr
@@ -140,19 +158,98 @@ class Agent:
         self.log.add(f"编码模式 -> {mode}" + (f"（JPEG q{self.jpeg_quality}）" if mode == "jpeg" else ""))
         return self.status()
 
-    @staticmethod
-    def _encode_jpeg(img: Image.Image, quality: int, prefer_bytes: int = 10000,
-                     hard_limit: int = 14800) -> bytes | None:
-        """整帧 JPEG 编码（质量优先）。
+    def orientation_info(self) -> dict:
+        return {
+            "rotation": self.rotation,
+            "mirror_h": self.mirror_h,
+            "mirror_v": self.mirror_v,
+            "width": self.canvas_w,
+            "height": self.canvas_h,
+        }
 
-        规则：从请求质量（默认 45）每档降 5，优先压到 prefer_bytes(≤10KB) 以内；
-        质量不低于 25（3.5 寸屏观感足够）；若 25 档仍大于 prefer_bytes 但不超过
-        WebSocket 单帧 hard_limit(14.8KB) 就直接用 25 档，不再继续降质量；
-        只有 25 档超过 14.8KB（极少数高噪画面）才继续降到能装进单帧。
+    async def set_orientation(self, rotation=None, mirror_h=None, mirror_v=None) -> dict:
+        """设置屏幕旋转（0/90/180/270）与水平/垂直镜像；设备在线时即时下发并持久化。"""
+        if rotation is None:
+            new_rot = self.rotation
+        else:
+            try:
+                new_rot = int(rotation)
+            except (TypeError, ValueError):
+                raise ValueError("rotation 必须是 0、90、180 或 270")
+            if new_rot not in VALID_ROTATIONS:
+                raise ValueError("rotation 必须是 0、90、180 或 270")
+        def as_bool(v, cur):
+            if v is None:
+                return cur
+            if isinstance(v, str):
+                return v.strip().lower() in ("1", "true", "yes", "on")
+            return bool(v)
+        new_mh = as_bool(mirror_h, self.mirror_h)
+        new_mv = as_bool(mirror_v, self.mirror_v)
+        if (new_rot, new_mh, new_mv) == (self.rotation, self.mirror_h, self.mirror_v):
+            return {"ok": True, "orientation": self.orientation_info(), "device_applied": None, "device_error": None}
+
+        # 先把新 rotation 下发给设备（如果在线/配置了地址）；设备离线时只保存主机配置，
+        # 等下一次 hello_ack/连接时设备会自动同步。
+        device_applied = None
+        device_error = None
+        if new_rot != self.rotation and (self.devices or self.device_address):
+            try:
+                base_url, host = self._device_target()
+                res = await asyncio.to_thread(
+                    self._device_request, base_url, "/config", {"rotation": new_rot}, 2.5
+                )
+                device_applied = bool(res.get("ok"))
+                if not device_applied:
+                    device_error = res.get("error") or f"HTTP {res.get('status')}"
+            except Exception as e:
+                device_applied = False
+                device_error = str(e)
+
+        self.rotation = new_rot
+        self.mirror_h = new_mh
+        self.mirror_v = new_mv
+        new_w, new_h = canvas_size_for_rotation(new_rot)
+        dims_changed = (new_w, new_h) != (self.canvas_w, self.canvas_h)
+        self.canvas_w, self.canvas_h = new_w, new_h
+        self._settings["rotation"] = new_rot
+        self._settings["mirror_h"] = new_mh
+        self._settings["mirror_v"] = new_mv
+        save_settings(self._settings, self.settings_path)
+        if dims_changed:
+            setter = getattr(self.source, "set_canvas", None)
+            if setter:
+                setter(new_w, new_h)
+        self.latest_img = None
+        self.latest565 = None
+        self.frame_id += 1
+        for dev in list(self.devices.values()):
+            dev.reset_sent = True
+            dev.force_tiles.clear()
+        mode = "竖屏" if new_w == 320 else "横屏"
+        extra = f" · 镜像 H={int(new_mh)} V={int(new_mv)}" if (new_mh or new_mv) else ""
+        dev_msg = "" if device_applied is None else (" · 设备已同步" if device_applied else f" · 设备未同步：{device_error}")
+        self.log.add(f"屏幕方向 -> {new_rot}° {mode} {new_w}×{new_h}{extra}{dev_msg}")
+        return {
+            "ok": True,
+            "orientation": self.orientation_info(),
+            "device_applied": device_applied,
+            "device_error": device_error,
+        }
+
+    @staticmethod
+    def _encode_jpeg(img: Image.Image, quality: int, prefer_bytes: int = 14000,
+                     hard_limit: int = 14800) -> bytes | None:
+        """整帧 JPEG 编码（画质优先，避免页面刷新压成残影）。
+
+        规则：从请求质量（默认 55）每档降 5，尽量保留画质：直到 hard_limit
+        之前都不主动多降；只有请求质量本身超单帧上限才逐档尝试，质量下限 35
+        （3.5 寸屏文字/细线足够清晰）；若 35 档仍超过 14.8KB 才继续降到能装进
+        WebSocket 单帧，防止整帧发送失败。
         """
-        q_hi = max(25, min(90, int(quality)))
+        q_hi = max(35, min(90, int(quality)))
         data = None
-        for q in range(q_hi, 24, -5):
+        for q in range(q_hi, 34, -5):
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
             data = buf.getvalue()
@@ -160,7 +257,7 @@ class Agent:
                 return data
         if data is not None and len(data) <= hard_limit:
             return data
-        for q in range(20, 4, -5):
+        for q in range(30, 4, -5):
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
             data = buf.getvalue()
@@ -179,7 +276,7 @@ class Agent:
             pass
 
         if mode == "pattern":
-            self.source = PatternSource()
+            self.source = PatternSource(self.canvas_w, self.canvas_h)
             extra = ""
         elif mode == "region":
             for k in ("monitor", "left", "top", "width", "height"):
@@ -188,14 +285,16 @@ class Agent:
             self.region["width"] = max(1, self.region["width"])
             self.region["height"] = max(1, self.region["height"])
             self.source = RegionSource(left=self.region["left"], top=self.region["top"],
-                                       width=self.region["width"], height=self.region["height"])
+                                       width=self.region["width"], height=self.region["height"],
+                                       canvas_w=self.canvas_w, canvas_h=self.canvas_h)
             extra = f" {self.region}"
         else:
             wid = str(kw.get("window_id") or "").strip()
             if not wid:
                 raise ValueError("window_id required")
             self.window = {"id": wid, "title": str(kw.get("title") or "")}
-            self.source = WindowSource(wid, self.window["title"])
+            self.source = WindowSource(wid, self.window["title"],
+                                       canvas_w=self.canvas_w, canvas_h=self.canvas_h)
             extra = f" {self.window}"
         self.source_mode = mode
         self.source_error = None
@@ -214,7 +313,7 @@ class Agent:
 
         try:
             async with dev.send_lock:
-                await ws.send_text(json.dumps({"type": "hello_ack", "proto": 1, "tile": TILE, "fps": self.fps}))
+                await ws.send_text(json.dumps({"type": "hello_ack", "proto": 1, "tile": TILE, "fps": self.fps, "rotation": self.rotation}))
         except Exception as e:
             self.log.add(f"hello_ack 发送失败：{e}", "error")
 
@@ -263,7 +362,7 @@ class Agent:
                         # asks us to resend the tiles under that rectangle.
                         x, y = int(obj.get("x", 0)), int(obj.get("y", 0))
                         w, h = int(obj.get("w", 0)), int(obj.get("h", 0))
-                        dev.force_tiles.update(rect_tiles(x, y, w, h))
+                        dev.force_tiles.update(rect_tiles(x, y, w, h, cols=self.canvas_w // TILE, rows=self.canvas_h // TILE))
                         self.log.add(f"设备请求刷新区域 ({x},{y},{w},{h}) -> {len(dev.force_tiles)} 块")
                     else:
                         self.log.add(f"设备消息 {peer}: {json.dumps(obj, ensure_ascii=False)[:200]}")
@@ -293,6 +392,11 @@ class Agent:
         tiles_s = bytes_s = frames_s = 0
         try:
             while True:
+                if dev.reset_sent:
+                    dev.reset_sent = False
+                    last_sent = None
+                    last_fid = -1
+                    dev.force_tiles.clear()
                 fid = self.frame_id
                 enc = self.encoding
                 if enc != last_enc:
@@ -302,10 +406,12 @@ class Agent:
                     self.log.add(f"发送模式 -> {dev.peer}: {enc}")
                 if fid != last_fid and self.latest565 is not None:
                     cur = self.latest565
+                    cols = self.canvas_w // TILE
+                    rows = self.canvas_h // TILE
                     use_jpeg = (enc == "jpeg")
                     tiles: list[int] = []
                     if enc != "jpeg":
-                        tiles = ALL_TILES if last_sent is None else tile_diff(last_sent, cur)
+                        tiles = list(range(cols * rows)) if last_sent is None else tile_diff(last_sent, cur)
                         if dev.force_tiles:
                             if last_sent is None:
                                 dev.force_tiles.clear()
@@ -331,7 +437,7 @@ class Agent:
                     else:
                         last_fid = fid
                         if tiles:
-                            for batch in pack_tiles(tiles):
+                            for batch in pack_tiles(tiles, cols=cols, rows=rows):
                                 msg = build_msg(cur, batch, seq)
                                 seq = (seq + 1) & 0xFFFF
                                 async with dev.send_lock:
@@ -393,6 +499,7 @@ class Agent:
             "device_address": self.device_address,
             "listen_port": self.listen_port,
             "config_path": str(self.config_path),
+            "orientation": self.orientation_info(),
         }
 
     def _persist_settings(self) -> None:
@@ -554,59 +661,6 @@ class Agent:
             raise RuntimeError(f"重启设备失败（{host}）：{reason}")
         return {"ok": True, "address": host}
 
-    # --------------------------------------------------------------------- OTA
-    async def flash_firmware(self, data: bytes) -> dict:
-        """Upload a firmware image to the first connected device's /ota endpoint."""
-        if not data:
-            raise ValueError("empty firmware")
-        if self.devices:
-            dev = next(iter(self.devices.values()))
-            ip = dev.hello.get("ip") or dev.peer.split(":")[0]
-        elif self.device_address:
-            ip = urllib.parse.urlsplit("http://" + self.device_address).hostname or ""
-        else:
-            raise RuntimeError("没有在线设备，也还没有配置 ESP32 地址")
-        if not ip:
-            raise RuntimeError("设备 IP 未知")
-        self.log.add(f"开始 OTA：{len(data)} 字节 -> {ip}")
-        result = await asyncio.to_thread(self._post_ota, ip, data)
-        self.log.add(f"OTA 结果：{result.get('ok')} status={result.get('status')}")
-        return result
-
-    @staticmethod
-    def _post_ota(ip: str, data: bytes) -> dict:
-        boundary = "----DeskCastOTA" + uuid.uuid4().hex
-        body = (
-            f"--{boundary}\r\n".encode()
-            + b'Content-Disposition: form-data; name="firmware"; filename="firmware.bin"\r\n'
-            + b"Content-Type: application/octet-stream\r\n\r\n"
-            + data
-            + f"\r\n--{boundary}--\r\n".encode()
-        )
-        req = urllib.request.Request(
-            f"http://{ip}/ota",
-            data=body,
-            method="POST",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return {
-                    "ok": resp.status == 200,
-                    "status": resp.status,
-                    "response": resp.read().decode("utf-8", "replace")[:200],
-                    "bytes": len(data),
-                }
-        except urllib.error.HTTPError as e:
-            return {
-                "ok": False,
-                "status": e.code,
-                "response": e.read().decode("utf-8", "replace")[:200],
-                "bytes": len(data),
-            }
-        except Exception as e:
-            return {"ok": False, "status": 0, "response": str(e)[:200], "bytes": len(data)}
-
     # ------------------------------------------------------------------- status
     def status(self) -> dict:
         devs = []
@@ -633,6 +687,7 @@ class Agent:
             "notifications": self.notifications[-30:],
             "settings": self.settings,
             "encoding": {"mode": self.encoding, "quality": self.jpeg_quality},
+            "orientation": self.orientation_info(),
         }
 
     def preview_jpeg(self, quality: int = 75) -> bytes | None:

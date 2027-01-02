@@ -12,7 +12,7 @@ deskcast/
 ├── docs/                         需求 / 实现 / 开发指南 / 接线
 ├── firmware/
 │   ├── tft_bringup/              屏幕点亮诊断固件（轮换 4 种面板配置）
-│   └── deskcast_device/          正式固件（v0.3.2：无触摸；BOOT 配网 + 瓦片/JPEG + 通知 + OTA）
+│   └── deskcast_device/          正式固件（v0.3.3：无触摸；BOOT 配网 + 瓦片/JPEG + 通知 + 旋转/镜像）
 │       ├── platformio.ini        espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv        OTA 双 app 各 1.875MB
 │       ├── include/secrets.h     WiFi/主机默认值（本地生成，不进 git）
@@ -26,7 +26,7 @@ deskcast/
     ├── deskcast_host/
     │   ├── __init__.py           版本号 __version__
     │   ├── __main__.py           CLI / 托盘 / 首次在当前目录生成 deskcast.json
-    │   ├── agent.py              帧生产、设备会话、瓦片/JPEG 发送、通知、设备地址/信息/重启、OTA
+    │   ├── agent.py              帧生产、设备会话、瓦片/JPEG 发送、通知、设备地址/信息/重启、方向
     │   ├── settings.py           deskcast.json 读写（当前执行目录）
     │   ├── server.py             FastAPI 路由 + WebSocket + 页面/静态资源
     │   ├── sources.py            抓屏源 + Windows DWM/DPI/窗口预览 + X11 xdotool
@@ -35,7 +35,7 @@ deskcast/
     │   ├── tiles.py              瓦片协议（16×16、RGB565、pack_tiles 行合并）
     │   └── web/                  index.html 控制台 / api.html API 文档 / style.css / theme.js
     ├── tools/test_window.py      480×320 动画测试窗口
-    └── tests/test_deskcast.py    pytest 单元/API 测试（16 项）
+    └── tests/test_deskcast.py    pytest 单元/API 测试（20 项）
 ```
 
 ### 1.1 固件 `src/main.cpp` 结构
@@ -71,7 +71,7 @@ deskcast/
 cd host
 uv venv --python /usr/bin/python3 --system-site-packages --clear .venv   # 或 python3 -m venv
 .venv/bin/pip install -r requirements-dev.txt   # Windows 上会自动安装 pywin32
-.venv/bin/python -m pytest -q tests/test_deskcast.py   # 16 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py   # 20 passed
 ```
 
 Windows 上需要 `pywin32`（已写入 `requirements.txt` 条件依赖）：`pip install -r host/requirements-dev.txt` 即可；CI 在打包前校验 `import win32gui`。
@@ -193,9 +193,9 @@ curl -s -X POST http://127.0.0.1:8098/api/encoding -H 'Content-Type: application
 curl -s -X POST http://127.0.0.1:8098/api/encoding -H 'Content-Type: application/json' -d '{"mode":"tiles"}'
 ```
 
-Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选窗口后截图高亮橙色框并显示每 2 秒刷新的窗口实时预览；点「应用投屏」/「投此窗口」后右下角 toast 提示成功；区域框选支持触屏 Pointer Events，日志保留滚动位置并支持复制，OTA 支持拖拽与进度条。
+Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选窗口后截图高亮橙色框并显示每 2 秒刷新的窗口实时预览；点「应用投屏」/「投此窗口」后右下角 toast 提示成功；区域框选支持触屏 Pointer Events，日志保留滚动位置并支持复制；「屏幕方向」可切换 0/90/180/270° 与水平/垂直镜像。
 
-### 4.4 通知与 OTA
+### 4.4 通知与固件烧录
 
 ```bash
 .venv/bin/python -m deskcast_host notify "构建完成" "耗时 42s" --priority normal --sound ding
@@ -219,7 +219,7 @@ curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octe
 
 ```bash
 cd host
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 16 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 20 passed
 export PLATFORMIO_CORE_DIR=~/.platformio
 pio run -d firmware/deskcast_device
 pio run -d firmware/tft_bringup
@@ -235,7 +235,7 @@ pio run -d firmware/tft_bringup
 6. NVS：上一步保存成功后，`pio run` 编译不含 `secrets.h` 的干净固件并烧录（不擦 NVS）→ 复位/断电重启 → 设备仍连上该 WiFi 和主机；错误密码配网失败 15s 后旧配置仍可重连。
 7. 重启：控制台「重启设备」（或 `POST /api/device/reboot`）0~1s 内返回成功，设备约 5–7s 重启并自动重连。
 8. 视频模式：全屏高变化窗口 + FPS 30 + 勾选「视频模式（JPEG）」→ 状态 dev fps 约 7–8，heap 稳定；取消勾选回到瓦片模式自动全屏重发。
-9. OTA：上传新 `.bin` → 串口日志 → 重连后 hello `fw` 新版本。
+9. 固件烧录（脚本/`pio run -t upload` 或直接设备 `/ota`）→ 串口日志 → 重连后 hello `fw` 新版本。
 10. Web/API：亮暗主题切换刷新后保持；`/api-docs` 页面可打开、代码块可复制；日志/历史正常。
 11. 单文件：`scripts/build_linux.sh` → 空目录运行 `dist/deskcast-host --no-tray --port 8099` → 当前目录生成 `deskcast.json`，`/`、`/api-docs`、`/style.css`、`/theme.js`、`/api/settings` 均 200。
 
@@ -248,7 +248,7 @@ pio run -d firmware/tft_bringup
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.4`（Web 控制台/API 文档交互迭代；固件仍为 v0.3.2）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.5`（等比缩放 + 屏幕方向/旋转/镜像；固件 v0.3.3）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -271,7 +271,7 @@ gh release upload v0.3.2 \
 - 主机版本：`host/deskcast_host/__init__.py::__version__`；固件：`main.cpp::FW_VERSION`。
 - **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `rm .pio/build/esp32dev/src/main.cpp.o` → `pio run` → 验证 bin 里没有 SSID/密码/主机 IP → 备份为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
 - Windows 构建依赖 `pywin32`：`requirements.txt` 已含条件依赖；CI `host-build (windows-latest)` 会先跑 `python -c "import win32gui"` 再 PyInstaller，自动产出 `deskcast-host.exe`。
-- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 16 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
+- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 20 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
 
 ## 7. 常见故障排查
 

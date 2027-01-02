@@ -107,8 +107,33 @@ def _run(cmd: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def _sct_grab(rect: dict, sct_holder: list) -> Image.Image:
-    """Grab a rect with a cached mss instance and convert to a 480x320 PIL image."""
+def fit_to_canvas(img: Image.Image, width: int = W, height: int = H,
+                  bg: tuple[int, int, int] = (0, 0, 0)) -> Image.Image:
+    """等比缩放并居中放到 width×height 画布，空白处用 bg 补边（不拉伸）。
+
+    例如 1920×1080 -> 480×270 内容 + 上下各 25px 黑边；1080×1920 -> 180×320
+    内容 + 左右各 150px 黑边。缩放用 BICUBIC，兼顾文字清晰度和抓屏 CPU 开销。
+    """
+    src = img.convert("RGB")
+    width = max(1, int(width))
+    height = max(1, int(height))
+    sw, sh = src.size
+    if (sw, sh) == (width, height):
+        return src
+    scale = min(width / sw, height / sh)
+    nw = max(1, min(width, int(round(sw * scale))))
+    nh = max(1, min(height, int(round(sh * scale))))
+    resized = src.resize((nw, nh), Image.BICUBIC)
+    if (nw, nh) == (width, height):
+        return resized
+    canvas = Image.new("RGB", (width, height), bg)
+    canvas.paste(resized, ((width - nw) // 2, (height - nh) // 2))
+    return canvas
+
+
+def _sct_grab(rect: dict, sct_holder: list,
+              out_w: int = W, out_h: int = H) -> Image.Image:
+    """Grab a rect with a cached mss instance and fit it into out_w×out_h canvas."""
     if mss is None:
         raise SourceError("mss 不可用：请先安装 requirements.txt 依赖")
     if not sct_holder:
@@ -121,9 +146,7 @@ def _sct_grab(rect: dict, sct_holder: list) -> Image.Image:
     except Exception as e:
         raise SourceError(f"抓取失败: {e}") from e
     img = Image.frombytes("RGB", shot.size, shot.rgb)
-    if img.size != (W, H):
-        img = img.resize((W, H), Image.BILINEAR)
-    return img
+    return fit_to_canvas(img, out_w, out_h)
 
 
 def _close_sct(sct_holder: list) -> None:
@@ -141,32 +164,47 @@ def _close_sct(sct_holder: list) -> None:
 class PatternSource:
     kind = "pattern"
 
-    def __init__(self) -> None:
+    def __init__(self, canvas_w: int = W, canvas_h: int = H) -> None:
         self.n = 0
+        self.canvas_w = int(canvas_w)
+        self.canvas_h = int(canvas_h)
+
+    def set_canvas(self, width: int, height: int) -> None:
+        self.canvas_w = int(width)
+        self.canvas_h = int(height)
 
     def grab(self) -> Image.Image:
         img = make_pattern_frame(time.time(), self.n)
         self.n += 1
-        return img
+        if (self.canvas_w, self.canvas_h) == (W, H):
+            return img
+        return fit_to_canvas(img, self.canvas_w, self.canvas_h)
 
     def close(self) -> None:
         pass
 
 
 class RegionSource:
-    """Capture a rectangle of the desktop and resize it to 480x320."""
+    """Capture a rectangle of the desktop and fit it into the active canvas."""
 
     kind = "region"
 
-    def __init__(self, left: int = 0, top: int = 0, width: int = 480, height: int = 320) -> None:
+    def __init__(self, left: int = 0, top: int = 0, width: int = 480, height: int = 320,
+                 canvas_w: int = W, canvas_h: int = H) -> None:
         self.rect = {
             "left": int(left), "top": int(top),
             "width": max(1, int(width)), "height": max(1, int(height)),
         }
+        self.canvas_w = int(canvas_w)
+        self.canvas_h = int(canvas_h)
         self._sct: list = []
 
+    def set_canvas(self, width: int, height: int) -> None:
+        self.canvas_w = int(width)
+        self.canvas_h = int(height)
+
     def grab(self) -> Image.Image:
-        return _sct_grab(self.rect, self._sct)
+        return _sct_grab(self.rect, self._sct, self.canvas_w, self.canvas_h)
 
     def close(self) -> None:
         _close_sct(self._sct)
@@ -182,12 +220,19 @@ class WindowSource:
 
     kind = "window"
 
-    def __init__(self, window_id: str, title: str = "") -> None:
+    def __init__(self, window_id: str, title: str = "",
+                 canvas_w: int = W, canvas_h: int = H) -> None:
         self.window_id = str(window_id)
         self.title = title
+        self.canvas_w = int(canvas_w)
+        self.canvas_h = int(canvas_h)
         self._sct: list = []
         self._geom: dict | None = None
         self._geom_at = 0.0
+
+    def set_canvas(self, width: int, height: int) -> None:
+        self.canvas_w = int(width)
+        self.canvas_h = int(height)
 
     def _geometry(self) -> dict:
         system = platform.system()
@@ -226,7 +271,7 @@ class WindowSource:
         if self._geom is None or now - self._geom_at > 0.25:
             self._geom = self._geometry()
             self._geom_at = now
-        return _sct_grab(self._geom, self._sct)
+        return _sct_grab(self._geom, self._sct, self.canvas_w, self.canvas_h)
 
     def close(self) -> None:
         _close_sct(self._sct)

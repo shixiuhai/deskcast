@@ -41,31 +41,36 @@ def to565(img: Image.Image) -> np.ndarray:
 def tile_diff(prev: np.ndarray | None, cur: np.ndarray) -> list[int]:
     """Return indices of 16x16 tiles that changed between two frames.
 
-    `prev is None` means "no previous frame" -> request a full keyframe.
+    Supports both landscape 480x320 (30x20) and portrait 320x480 (20x30)
+    frames: grid shape is derived from `cur`, so the same 600 tiles work for
+    any orientation divisible by 16. `prev is None` means full keyframe.
     """
-    if prev is None:
-        return ALL_TILES
+    rows, cols = cur.shape[0] // TILE, cur.shape[1] // TILE
+    total = cols * rows
+    if prev is None or prev.shape != cur.shape:
+        return list(range(total))
     diff = prev != cur
-    tile_changed = diff.reshape(ROWS, TILE, COLS, TILE).any(axis=(1, 3))
+    tile_changed = diff.reshape(rows, TILE, cols, TILE).any(axis=(1, 3))
     return np.flatnonzero(tile_changed.ravel()).tolist()
 
 
-def pack_tiles(tiles: list[int], max_tiles: int = MAX_TILES_PER_MSG) -> list[list[int]]:
+def pack_tiles(tiles: list[int], max_tiles: int = MAX_TILES_PER_MSG,
+               cols: int = COLS, rows: int = ROWS) -> list[list[int]]:
     """Order changed tiles into row-major contiguous runs and batch them.
 
     A run is consecutive columns in the same tile row (max `max_tiles` wide).
     Multiple runs from small diffs are packed together while the batch stays
-    <= `max_tiles`; full-frame keyframes therefore become 40 batches of
-    16/14 tiles per row (one wide pushImage per batch on the device).
+    <= `max_tiles`; full-frame keyframes therefore become batches of 16/14
+    tiles per row (landscape 30x20 -> 40 messages; portrait 20x30 -> 60).
     """
-    uniq = sorted(set(int(t) for t in tiles if 0 <= int(t) < COLS * ROWS))
+    uniq = sorted(set(int(t) for t in tiles if 0 <= int(t) < cols * rows))
     if not uniq:
         return []
     runs: list[list[int]] = []
     cur: list[int] = []
     prev_row = prev_col = -1
     for idx in uniq:
-        row, col = divmod(idx, COLS)
+        row, col = divmod(idx, cols)
         contiguous = cur and row == prev_row and col == prev_col + 1 and len(cur) < max_tiles
         if not contiguous and cur:
             runs.append(cur)
@@ -86,20 +91,22 @@ def pack_tiles(tiles: list[int], max_tiles: int = MAX_TILES_PER_MSG) -> list[lis
     return batches
 
 
-def rect_tiles(x: int, y: int, w: int, h: int) -> list[int]:
+def rect_tiles(x: int, y: int, w: int, h: int,
+               cols: int = COLS, rows: int = ROWS) -> list[int]:
     """Return tile indices intersecting the given pixel rectangle."""
     x0 = max(0, int(x) // TILE)
     y0 = max(0, int(y) // TILE)
-    x1 = min(COLS, (int(x) + int(w) + TILE - 1) // TILE)
-    y1 = min(ROWS, (int(y) + int(h) + TILE - 1) // TILE)
-    return [r * COLS + c for r in range(y0, y1) for c in range(x0, x1)]
+    x1 = min(cols, (int(x) + int(w) + TILE - 1) // TILE)
+    y1 = min(rows, (int(y) + int(h) + TILE - 1) // TILE)
+    return [r * cols + c for r in range(y0, y1) for c in range(x0, x1)]
 
 
 def build_msg(frame565: np.ndarray, tiles: list[int], seq: int) -> bytes:
     """Pack a list of tile indices + pixel data into one binary WS message."""
+    cols = frame565.shape[1] // TILE
     out = bytearray(struct.pack("<BBHHBB", 1, 0, seq & 0xFFFF, len(tiles), TILE, 0))
     for idx in tiles:
-        row, col = divmod(idx, COLS)
+        row, col = divmod(idx, cols)
         tile = frame565[row * TILE:(row + 1) * TILE, col * TILE:(col + 1) * TILE]
         out += struct.pack("<H", idx)
         out += tile.astype("<u2").tobytes()
