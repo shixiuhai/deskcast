@@ -390,6 +390,8 @@ def test_http_api(tmp_path):
         assert r.status_code == 200 and "DeskCast" in r.text
         assert "/api-docs" in r.text and "theme-toggle" in r.text and "dev-addr" in r.text
         assert "win-preview" in r.text and "btn-dev-reboot" in r.text
+        assert "modal-backdrop" in r.text and "confirmModal(" in r.text
+        assert "confirm(" not in r.text  # 弹窗必须用自定义 modal，不用原生 confirm
         assert "btn-touch-cal" not in r.text
         r = client.get("/api-docs")
         assert r.status_code == 200 and "通知推送" in r.text and "/api/notify" in r.text

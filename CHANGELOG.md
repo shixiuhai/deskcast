@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.9 (2027-01-02)
+
+### 发布准备与交接文档
+- Web 控制台「重启设备」确认改用页面自定义模态弹窗（支持 Esc/遮罩关闭、焦点管理），移除浏览器原生 `confirm()`；pytest 增加标记回归
+- 新增文档导航 [docs/README.md](docs/README.md)、贡献/交接指南 [CONTRIBUTING.md](CONTRIBUTING.md)、开发指南「交接速览」；补充编译/烧录/干净固件/串口诊断（`status`/`spitest`）、设备 `/ota` 注意事项、80MHz SPI 测试结论、发布检查清单
+- 固件 `v0.3.5`；主机端 `0.3.9`；pytest 22 项通过
+
+## 固件 v0.3.5 (2027-01-02)
+
+### SPI 超频深度测试与诊断工具
+- 80MHz SPI 深度测试（`-DSPI_WRITE_HZ=80000000`）：整屏 `pushImage` 写入从 94ms 降到 49ms、全屏 JPEG 绘制约 97ms→68ms，但串口 `spitest` 写满屏确定性图案后经 MISO 读回 GRAM：**153,600 像素中 153,583 不一致（99.989%）**，判定当前 ESP32/杜邦线/屏模组在 80MHz 下信号不可靠，**不启用**，固件默认恢复 40MHz（94–95ms，`bad=0`）。请求 60MHz 会被 ESP32 SPI 分频舍入回 40MHz（write_ms 不变）。
+- 新增串口诊断：`spitest`（写读回 GRAM 校验，覆盖当前画面）、`status` 增加 `spi=...Hz`、`drawLast/Avg/Max/N`（JPEG 解码+绘制耗时）；新增 `SPI_WRITE_HZ` 编译期覆盖宏，换短排线/屏模组后可复测。
+- 固件 `v0.3.5`（Flash 69.6% / RAM 20.3%，干净构建不含 WiFi 凭据）；主机端仍为 `0.3.8`；pytest 22 项通过。
+
 ## v0.3.8 (2027-01-02)
 
 ### 固件 v0.3.4：裁边 JPEG（协议 proto 2）+ 15 秒 WS 读超时

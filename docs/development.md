@@ -5,6 +5,26 @@
 
 ---
 
+## 0. 交接速览（先读这里）
+
+| 事项 | 位置 / 命令 |
+|:--|:--|
+| 版本对应 | 主机端 `0.3.9`；设备固件 `v0.3.5`；WebSocket 协议 `proto 2`（hello 带 `"rect":1`，兼容旧 `fmt=0`） |
+| 主机端环境 | `cd host && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt` |
+| 主机端测试 | `.venv/bin/python -m pytest -q tests/test_deskcast.py` → 22 passed |
+| 启动主机端 | `.venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098`；浏览器开 `http://127.0.0.1:8098/` |
+| 固件编译 | `cd firmware/deskcast_device && pio run`；产物 `.pio/build/esp32dev/firmware.bin` |
+| 固件烧录 | `pio run -t upload`（CP2102 `/dev/ttyUSB0`，esptool 自动进 bootloader）；或见 §3.1 的干净构建步骤 |
+| 串口诊断 | 115200 8N1：`status`（含 `spi=40000000Hz`、`drawLast/Avg/Max`）、`spitest`（GRAM 读回校验，会覆盖屏幕）、`portal`、`reboot` |
+| 设备配网 | 长按 BOOT 2.5s → 连热点 `DeskCast-XXXX` → 浏览器 `http://192.168.4.1/` 保存 2.4G WiFi + 主机 IP；成功后写 NVS |
+| 连到主机 | Web 控制台「设备与网络」填 ESP32 IP → 「连接 / 应用」；或 `POST /api/device/connect` |
+| 测试依赖 | Linux 需要 DISPLAY + `xdotool`（窗口抓取）、`mss`；Windows 需要 `pywin32`（requirements 自动装） |
+| 不入库 | `firmware/deskcast_device/include/secrets.h`（本地 WiFi 默认值）、`docs/private-notes.md`、`.venv`、`.pio`、日志、本机备份 |
+| 公开固件要求 | **不包含 `secrets.h`**，bin 内不得出现 SSID/密码/主机 IP；本机 NVS 保存的配置在重新烧录后保留 |
+| 已知硬件边界 | ILI9488 SPI 40MHz 稳定上限（整屏写入约 95ms）；80MHz 实测 GRAM 校验失败（见 §4.6）；无 PSRAM/TE，无法完全消除整屏刷新的撕裂 |
+
+---
+
 ## 1. 仓库地图
 
 ```
@@ -12,7 +32,7 @@ deskcast/
 ├── docs/                         需求 / 实现 / 开发指南 / 接线
 ├── firmware/
 │   ├── tft_bringup/              屏幕点亮诊断固件（轮换 4 种面板配置）
-│   └── deskcast_device/          正式固件（v0.3.4：无触摸；BOOT 配网 + 瓦片/裁边 JPEG + 通知 + 旋转/镜像）
+│   └── deskcast_device/          正式固件（v0.3.5：无触摸；BOOT 配网 + 瓦片/裁边 JPEG + 通知 + 旋转/镜像）
 │       ├── platformio.ini        espressif32@6.13.0, LovyanGFX, WebSockets, ArduinoJson
 │       ├── partitions.csv        OTA 双 app 各 1.875MB
 │       ├── include/secrets.h     WiFi/主机默认值（本地生成，不进 git）
@@ -42,22 +62,22 @@ deskcast/
 
 | 区块 | 作用 |
 |---|---|
-| `LGFX` 类 | ILI9488 面板 + VSPI 27MHz（不再包含触摸驱动） |
+| `LGFX` 类 | ILI9488 面板 + VSPI 40MHz（`SPI_WRITE_HZ` 可覆盖；不含触摸驱动） |
 | 配置 NVS | `loadConfig/saveConfig/saveHostConfig`，命名空间 `deskcast` 字段 `ssid/pass/host/port/name` |
 | 配网门户 | `PORTAL_HTML` + `handlePortalRoot/Scan/Config/Status/Save/NotFound` + `startPortal/closePortal`；`pending*` 暂存新配置，连上 WiFi 后才写 NVS |
 | 设备 HTTP | `setupDeviceHttpRoutes`：`GET /`、`GET/POST /config`、`POST /reboot`、`POST /ota` |
-| 画面 | `handleTiles`（瓦片行合并宽 `pushImage`，固定行跨度 `stageBuf`）、`wsEvent` 中 `type=0x03` 走 `drawJpg` |
+| 画面 | `handleTiles`（瓦片行合并宽 `pushImage`，固定行跨度 `stageBuf`）、`wsEvent` 中 `type=0x03` 走 `drawJpg`（`fmt=1` 为裁边矩形 JPEG） |
 | 通知 | `showToast/dismissToast`（`efontCN_16` 顶部 96px + `refresh_rect`） |
-| 主循环 | 串口命令、门户状态机（connecting/connected 延迟关热点/failed）、设备 HTTP、WiFi 重连、WS、BOOT 键、5s 状态 |
+| 主循环 | 串口命令（`status`/`spitest`/`portal`/`reboot`）、门户状态机、设备 HTTP、WiFi 重连、WS、BOOT 键、5s 状态 |
 
-**注意**：固件链接 `efontCN_16`，已启用自定义分区（1.875MB app）；当前 Flash 69.4%、RAM 20.3%（含 16KB 瓦片 staging/run 缓冲）。
+**注意**：固件链接 `efontCN_16`，已启用自定义分区（1.875MB app）；v0.3.5 构建 Flash 69.6%、RAM 20.3%（含 16KB 瓦片 staging/run 缓冲）。
 
 ### 1.2 主机端要点
 
 | 文件 | 职责 | 扩展点 |
 |---|---|---|
-| `agent.py` | `_producer_loop` 产帧；`handle_device` 收设备 JSON；`_send_loop` 瓦片/JPEG 发送；`send_notify`；`set_encoding`；`configure_device/get_device_info/reboot_device`；`flash_firmware`；`status` | 新协议消息 → `handle_device` 分支；新状态 → `status()` |
-| `sources.py` | Pattern/Region/Window 抓屏；`list_monitors/list_windows/window_png/screenshot_png`；Windows `_is_windows_cloaked/_windows_window_rect/_init_windows_dpi` | 新抓屏源实现 `grab()/close()`；Windows 枚举过滤在 `list_windows` |
+| `agent.py` | `_producer_loop` 产帧；`handle_device` 收设备 JSON；`_send_loop` 瓦片/JPEG 发送；`send_notify`；`set_encoding`；`configure_device/get_device_info/reboot_device`；`fit_rect` 裁边发送；`status` | 新协议消息 → `handle_device` 分支；新状态 → `status()` |
+| `sources.py` | Pattern/Region/Window 抓屏；`fit_rect()` 计算有效内容矩形（各 source 暴露 `content_rect`）；`list_monitors/list_windows/window_png/screenshot_png`；Windows DWM/DPI | 新抓屏源实现 `grab()/close()` 并维护 `content_rect`；Windows 枚举过滤在 `list_windows` |
 | `tiles.py` | `to565`、`tile_diff`、`pack_tiles`、`rect_tiles`、`build_msg` | 改协议时同步 `main.cpp handleTiles` |
 | `server.py` | 所有 HTTP/WS 路由与静态页 | 新接口加路由，Web/API 文档同步 |
 | `web/index.html` | 控制台全部交互（无构建步骤） | 改完浏览器强刷；跑 pytest |
@@ -107,16 +127,21 @@ cp secrets.example.h secrets.h
 ```bash
 cd firmware/deskcast_device
 pio run              # 产物 .pio/build/esp32dev/firmware.bin
-pio run -t upload    # 烧录（CP2102 自动复位）
+pio run -t upload    # 烧录（默认 upload_port=/dev/ttyUSB0，CP2102 自动进 bootloader）
 ```
 
-烧录前确认 `/dev/ttyUSB0` 没被占用：`fuser -v /dev/ttyUSB0`。串口 115200 8N1。
+**干净固件（发布/无本地 WiFi 密码）**：先临时移走 `include/secrets.h` 再编译，产物复制为 `deskcast-vX.Y.Z-firmware-clean.bin`，用 `strings firmware.bin | grep -E 'SSID|WIFI_PASS|主机IP'` 验证无凭据后恢复 `secrets.h`。NVS 中保存的 WiFi/主机/旋转配置在 USB 烧录后保留（不要 `erase_flash`）。
+
+烧录前确认 `/dev/ttyUSB0` 没被占用：`fuser -v /dev/ttyUSB0`；Linux 需要当前用户在 `dialout` 组或用 root。串口 115200 8N1。
 
 串口调试命令（发一行文本）：
 
-- `status`：打印 WiFi 状态、省电模式、IP、RSSI、heap、WS/portal、rxTiles；
+- `status`：打印 WiFi 状态、省电模式、IP、RSSI、heap、WS/portal、rxTiles、`spi=...Hz`、`drawLast/Avg/Max`（JPEG 解码+绘制耗时 µs）、`drawN`；
+- `spitest`：写满屏确定性图案后用 MISO 读回 GRAM 逐像素比对（`bad=0` 表示该 SPI 频率当前信号完整；会覆盖屏幕，测完主机下一帧会重绘）；
 - `portal`：打开配网热点（等同长按 BOOT 2.5s）；
 - `reboot`：重启。
+
+**设备 HTTP `/ota` 注意**：固件保留了 `POST /ota`（multipart 字段 `firmware`），但设备绘制投屏帧时主循环每次 `handleClient` 间隔变长，高帧率推流中上传 1.3MB 可能超过 1–2 分钟或超时；推荐 USB 串口 `pio run -t upload`，或先把主机 FPS 降到 1~2 再 OTA。主机端 v0.3.5 起已移除 Web 控制台 OTA 与 `/api/ota` 代理。
 
 ### 3.2 BOOT 配网调试流程
 
@@ -141,12 +166,12 @@ cd firmware/tft_bringup && pio run -t upload
 ### 3.4 日常固件修改流程
 
 1. 改 `src/main.cpp`；关键流程补中文注释；
-2. `pio run` 看 Flash（当前 69.4%）与 RAM（20.3%）；
+2. `pio run` 看 Flash（当前 69.6%）与 RAM（20.3%）；
 3. `pio run -t upload`；
 4. 串口/主机日志确认：`WiFi OK` → `WS connected` → `keyframe` → 画面更新；发通知确认浮层；切窗口确认无花屏；
 5. 同步更新 `docs/implementation.md`、协议章节、CHANGELOG。
 
-**协议同步规则**：`tiles.py build_msg/pack_tiles` ↔ `main.cpp handleTiles`；JPEG `[0x03,0,seq_lo,seq_hi]` ↔ `wsEvent` 的 `drawJpg`；JSON 消息两边同步；字段写入 `docs/implementation.md §5`。
+**协议同步规则**：`tiles.py build_msg/pack_tiles` ↔ `main.cpp handleTiles`；整帧 JPEG `[0x03,0,seq_lo,seq_hi]+JPEG` 与裁边 JPEG `[0x03,1,seq_lo,seq_hi,x,y,w,h(u16×4)]+JPEG` ↔ `wsEvent` 的 `drawJpg`；`hello` 的 `proto:2/rect:1` 能力位决定主机是否发送裁边帧；JSON 消息两边同步；字段写入 `docs/implementation.md §5`。
 
 ## 4. 主机端：运行、调试、加功能
 
@@ -201,11 +226,12 @@ Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选�
 .venv/bin/python -m deskcast_host notify "构建完成" "耗时 42s" --priority normal --sound ding
 curl -s -X POST http://127.0.0.1:8098/api/notify -H 'Content-Type: application/json' \
   -d '{"app":"DeskCast","title":"测试通知","body":"中文正文","priority":"high","ttl":4000}'
-# 固件烧录：脚本 / `pio run -t upload`，或直接向设备 HTTP `POST /ota` 上传 firmware.bin
-# （主机端 v0.3.5 起不再提供 /api/ota 代理）
+# 固件烧录：优先 USB 串口 `cd firmware/deskcast_device && pio run -t upload`
+# 设备 HTTP `POST /ota` 仍保留（multipart 字段 firmware），但投屏高帧率时主循环忙会导致上传很慢/超时；
+# 主机端 v0.3.5 起不再提供 Web OTA 与 /api/ota 代理
 ```
 
-设备串口 `[OTA] start/received/upload ok, restarting`，重启后 hello 的 `fw` 变为新版本。Linux 桌面通知监听：`--notify-listen`。
+USB 烧录（`pio run -t upload`）约 30 秒（含编译）；成功日志 `Wrote ... at 0x00010000 ... Hash of data verified`，重启后串口/主机 hello 的 `fw` 变为新版本。Linux 桌面通知监听：`--notify-listen`。
 
 ### 4.5 修改/扩展代码
 
@@ -241,14 +267,16 @@ pio run -d firmware/tft_bringup
 
 ### 4.6 投屏优化参数速查
 
-- `firmware/deskcast_device/src/main.cpp`：`SPI_WRITE_HZ` 默认 `40000000`（40MHz）；若长杜邦线出现花屏/不稳定改为 `27000000`。`platformio.ini` 的 `-DWEBSOCKETS_TCP_TIMEOUT=15000` 把 WS 读帧超时从 5s 放宽到 15s（防止 2.4G 卡顿误断）；`wsEvent` 支持 0x03 `fmt=1` 裁边 JPEG。
+- `firmware/deskcast_device/src/main.cpp`：`SPI_WRITE_HZ` 默认 `40000000`（40MHz，整屏写入约 94–95ms）；若长杜邦线出现花屏/不稳定改为 `27000000`。`platformio.ini` 的 `-DWEBSOCKETS_TCP_TIMEOUT=15000` 把 WS 读帧超时从 5s 放宽到 15s（防止 2.4G 卡顿误断）；`wsEvent` 支持 0x03 `fmt=0` 整屏与 `fmt=1` 裁边 JPEG。
+- **80MHz SPI 深度测试结论（2026-01-02，当前硬件/杜邦线）**：用 `-DSPI_WRITE_HZ=80000000` 编译后，串口 `spitest` 写满屏确定性图案并经 MISO 读回 GRAM：写入耗时从 94ms 降到 49ms，但 **153,600 像素中 153,583 像素不一致（99.989%）**，JPEG 绘制耗时约 68ms 但画面数据错误；60MHz 请求被 ESP32 时钟分频舍入回 40MHz（write_ms 仍 95ms，bad=0）。因此固件默认保持 40MHz，禁止默认启用 80MHz；换短排线/不同屏模组后可改 `-DSPI_WRITE_HZ=80000000` 并用 `spitest` 复测，`bad=0` 才可用。
+- **串口诊断**：`status` 输出 `spi=...Hz drawLast/Avg/Max=...us drawN=...`，用于对比不同 SPI 频率/优化；`spitest` 做写读回校验（会覆盖画面）。40MHz 基线实测：全屏 `pushImage` 写 94ms，全屏 `drawJpg` 约 97–98ms，裁边 480×270 约 82–83ms。
 - 瓦片合并：`MAX_RUN_TILES=16`、`stageBuf` 固定行跨度（16 块宽）暂存，flush 时按实际宽度紧凑拷到 `runBuf` 再 `pushImage`；不要在写入过程中改变行跨度。
-- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片；进入运动期后 `AUTO_JPEG_HOLD_S=1.5s` 内只发整帧 JPEG）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤14KB、质量下限 35、WS 硬上限 14.8KB，`optimize=True` 最优 Huffman 表）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
-- 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
+- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片；进入运动期后 `AUTO_JPEG_HOLD_S=1.5s` 内只发整帧 JPEG）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤14KB、质量下限 35、WS 硬上限 14.8KB，`optimize=True` 最优 Huffman 表）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码；hello `rect=1` 时主机先发整屏帧清屏再发 480×270 等内容矩形裁边帧。
+- 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口、行带 JPEG 解码等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.8`（裁边 JPEG proto 2；固件 v0.3.4）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前代码版本：主机端 `v0.3.9`、固件 `v0.3.5`（裁边 JPEG proto 2 + 15s WS 超时 + 串口诊断）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -258,20 +286,25 @@ cd deskcast
 git status
 git add -A && git commit -m "feat(firmware): ..."
 git push origin main
-git tag v0.3.2 && git push origin v0.3.2
-gh release create v0.3.2 --title "v0.3.2" --notes-file /tmp/notes.md
-gh release upload v0.3.2 \
+# 发布 tag 以主机版本为准（CURRENT=v0.3.9）：
+CURRENT=v0.3.9
+git tag "$CURRENT" && git push origin "$CURRENT"
+gh release create "$CURRENT" --title "DeskCast $CURRENT" --notes-file /tmp/release-notes.md
+gh release upload "$CURRENT" \
   /tmp/deskcast-host-windows-x64.exe#deskcast-host-windows-x64.exe \
   /tmp/deskcast-host-linux-x64#deskcast-host-linux-x64 \
-  /tmp/deskcast-v0.3.2-firmware-clean.bin#deskcast-v0.3.2-firmware-clean.bin
+  /tmp/deskcast-v0.3.5-firmware-clean.bin#deskcast-v0.3.5-firmware-clean.bin
+# Linux 二进制：host/scripts/build_linux.sh；Windows exe 由 CI windows-latest 产出
 ```
+
+> 发布前确认 `CHANGELOG.md` 已记录主机/固件版本对应；GitHub Actions 的固件构建必须不带 `secrets.h`；Release 附件命名与 tag 一致。
 
 ### 6.2 版本号与发布检查
 
 - 主机版本：`host/deskcast_host/__init__.py::__version__`；固件：`main.cpp::FW_VERSION`。
-- **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `rm .pio/build/esp32dev/src/main.cpp.o` → `pio run` → 验证 bin 里没有 SSID/密码/主机 IP → 备份为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
+- **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `pio run`（必要时 `rm .pio/build/esp32dev/src/main.cpp.o`）→ `strings .pio/build/esp32dev/firmware.bin | grep -E 'SSID|WIFI_PASS|192.168.'` 无匹配 → 复制为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
 - Windows 构建依赖 `pywin32`：`requirements.txt` 已含条件依赖；CI `host-build (windows-latest)` 会先跑 `python -c "import win32gui"` 再 PyInstaller，自动产出 `deskcast-host.exe`。
-- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 22 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
+- 检查清单：`implementation.md` 状态/对照最新；协议同步（hello proto/rect、0x03 fmt=0/1）；`pio run` Flash ≤ 70%、RAM ≤ 25%；pytest 22 passed；`spitest` 在目标板 `bad=0`；`git grep` 无凭据/无私有笔记；根有 MIT LICENSE；README 写明授权；CHANGELOG 有版本条目；打 tag 并推送。
 
 ## 7. 常见故障排查
 
@@ -279,9 +312,9 @@ gh release upload v0.3.2 \
 |---|---|
 | 找不到串口 / 烧录失败 | `lsusb` 应有 `10c4:ea60 CP210x`；`fuser -v /dev/ttyUSB0` 停掉占用程序（其他小屏管理服务也会扫串口） |
 | PlatformIO 下载巨大/断流 | 固定 `espressif32@6.13.0`，不要用 9.x |
-| 编译 Flash 超限 | 当前 69.4%，1.875MB app 分区；精简字体/代码或调大分区 |
+| 编译 Flash 超限 | 当前 69.6%，1.875MB app 分区；精简字体/代码或调大分区 |
 | 屏幕背光无画面 | 按 [wiring.md](wiring.md) 核对（RESET→TX2、DC→RX2、SDI→D23、SDO→D19）；用 `tft_bringup` 轮换确认面板配置 |
-| 屏幕花屏/乱码/残影 | 确认是 v0.3.2+ 固件（瓦片行合并已修复 fixed-stride 缓冲）；确认 `SPI_WRITE_HZ=27000000`（40MHz 在长杜邦线上会不稳）；接线短且远离干扰；复位 ESP32 重连；整页 1080p 缩到 480×320 小字看不清属物理限制，请框选 480×320 区域 |
+| 屏幕花屏/乱码/残影 | 确认是 v0.3.2+ 固件（瓦片行合并已修复 fixed-stride 缓冲）；确认没有误用 `-DSPI_WRITE_HZ=80000000`（实测 80MHz 会大量像素错误，40MHz 才可靠）；串口 `spitest` 应 `bad=0`；长杜邦线可降 27MHz；整页 1080p 缩到 480×320 小字看不清属物理限制，请框选 480×320 区域 |
 | 设备不连主机 | 确认 ESP32 与主机同网段；`curl http://<esp32>/` 应返回 JSON；串口 `status` 看 IP/WS；`/api/device/connect` 重推主机地址 |
 | 设备偶发首次 WiFi 失败 | 固件会把失败日志打出来并在约 2s 后自动重试（loop 每 10s 重试 STA）；若长期失败检查 2.4G 信号/密码/是否 5G |
 | BOOT 配网热点连上打不开页面 | 手机/电脑连 `DeskCast-XXXX` 后手动访问 `http://192.168.4.1`；关掉移动数据避免走蜂窝；热点是开放的 |
@@ -292,6 +325,8 @@ gh release upload v0.3.2 \
 | 窗口投屏内容不对/被遮挡 | 当前按窗口几何抓屏，遮挡时抓到上层画面；WGC 抗遮挡未做；窗口移动时几何缓存 0.25s |
 | 视频/全屏很卡 | 2.4G 延迟高 + ESP32 lwIP TCP 接收窗口 5760B；播放视频请勾选「视频模式（JPEG）」；尽量让 ESP32 靠近路由器、避开干扰、主机用单网卡 |
 | 设备重启接口超时 | v0.3.2 已改为回包后 400ms 重启；旧固件升级 |
+| 视频推流偶发断线/重连 | 2.4G 丢包/抖动可让设备端 WS 读超时；v0.3.5 已把 `WEBSOCKETS_TCP_TIMEOUT` 提到 15s，仍偶发时查信道/距离；主机日志 `设备关闭连接 ... code=1002` 可定位 |
+| 日志里设备 `fps=0` 但 HTTP 正常 | 先查是否窗口被其他全屏窗口遮挡（截图/预览确认）；再用串口 `status` 看 `ws`/`drawN` |
 | 控制台截图/预览不刷新 | 控制台每 2 秒自动刷新（拖拽框选时暂停截图刷新）；确认浏览器未休眠；窗口预览失败会在下方显示原因 |
 | Web 控制台打不开 | 用主机 LAN IP:8098；防火墙放行；`ss -ltnp | grep 8098`；看 `host/agent.log` |
 | 托盘在服务器上报 "Failed to dock icon" | 无系统托盘管理器，用 `--no-tray` |
@@ -299,10 +334,12 @@ gh release upload v0.3.2 \
 
 ## 8. 交接清单
 
-- **硬件**：ESP32 30-pin + 3.5 寸 480×320 ILI9488 SPI 屏；触摸硬件已接线但当前固件不启用（归档分支 `archive/touch-ui-v0.2.3`）；喇叭未接。
-- **项目位置**：仓库根目录；本地 `firmware/deskcast_device/include/secrets.h`（0600，不入库）。
-- **运行服务**：主机端 `python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面另起 `Xvfb`（如 `:101`）。
-- **配置**：启动目录 `deskcast.json`（device_address/fps/encoding/jpeg_quality）。
-- **配网方式**：长按 BOOT 2.5s → 手机/电脑连 `DeskCast-XXXX` → `http://192.168.4.1` → 选 2.4G WiFi/密码/主机 IP → 保存；成功后才写 NVS。
-- **测试**：`cd host && .venv/bin/python -m pytest -q tests/test_deskcast.py`（15 项）；CI `.github/workflows/ci.yml`。
-- **已做/未做**：见 [implementation.md](implementation.md) §4 与 §8。
+- **硬件**：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI 屏（显示 9 针接线见 [wiring.md](wiring.md)）；触摸硬件已接线但固件不启用（归档分支 `archive/touch-ui-v0.2.3`）；喇叭未接。
+- **项目位置**：仓库根目录；版本对应见 `CHANGELOG.md`（当前主机 `0.3.9` / 固件 `v0.3.5`）。
+- **本地敏感文件**：`firmware/deskcast_device/include/secrets.h`（0600，不入库）；设备 NVS 保存 WiFi/主机/旋转/设备名；公开 Release 固件不带 secrets。
+- **运行服务**：主机端 `.venv/bin/python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面用 `--no-tray` 并另起 Xvfb（窗口抓取需要 X11 + `xdotool`）。
+- **配置**：启动目录 `deskcast.json`（device_address / fps / encoding / jpeg_quality / rotation / mirror_h / mirror_v）；设备 HTTP `GET /config` 可查当前 fw/name/host/port/rotation/w/h。
+- **配网方式**：长按 BOOT 2.5s → 手机/电脑连 `DeskCast-XXXX` → `http://192.168.4.1` → 选 2.4G WiFi/密码/主机 IP → 保存；成功后才写 NVS，失败/取消保留旧配置。
+- **烧录方式**：`cd firmware/deskcast_device && pio run -t upload`（CP2102 `/dev/ttyUSB0`）；详见 §3.1。串口诊断 `status` / `spitest`。
+- **测试**：主机端 `pytest -q tests/test_deskcast.py` → **22 passed**；固件 `pio run`（Flash 69.6% / RAM 20.3%）；实机串口自检 `spitest` → `bad=0`（40MHz）；CI `.github/workflows/ci.yml`。
+- **已知限制与后续方向**：视频整屏重绘在无帧缓冲/TE 下仍可能有 SPI 扫描撕裂；80MHz SPI 当前硬件校验失败，默认 40MHz；2.4G 链路抖动仍可能造成偶发重连；WGC 抗遮挡未做。详见 [implementation.md](implementation.md) §4、§8。

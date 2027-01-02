@@ -182,9 +182,60 @@
   </section>
 </main>
 <div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="modal-backdrop" class="modal-backdrop" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">
+    <h3 id="modal-title">确认操作</h3>
+    <p id="modal-body"></p>
+    <div class="modal-actions">
+      <button id="modal-cancel" type="button" class="secondary">取消</button>
+      <button id="modal-ok" type="button" class="danger">确认</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
+
+/* 自定义确认弹窗（替代浏览器原生 confirm；支持 Esc/遮罩关闭与键盘焦点循环） */
+function confirmModal({ title, body, okText = '确认', cancelText = '取消', danger = true }) {
+  return new Promise((resolve) => {
+    const backdrop = $('modal-backdrop');
+    const okBtn = $('modal-ok');
+    const cancelBtn = $('modal-cancel');
+    const lastFocus = document.activeElement;
+    $('modal-title').textContent = title || '确认操作';
+    $('modal-body').textContent = body || '';
+    okBtn.textContent = okText;
+    cancelBtn.textContent = cancelText;
+    okBtn.classList.toggle('danger', !!danger);
+    let done = false;
+    function close(result) {
+      if (done) return;
+      done = true;
+      backdrop.hidden = true;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      backdrop.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
+      resolve(result);
+    }
+    function onBackdrop(e) { if (e.target === backdrop) close(false); }
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); close(false); }
+      else if (e.key === 'Tab') {
+        e.preventDefault();
+        (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
+      }
+    }
+    okBtn.onclick = () => close(true);
+    cancelBtn.onclick = () => close(false);
+    backdrop.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+    backdrop.hidden = false;
+    cancelBtn.focus();
+  });
+}
 let monitors = [];
 let windows = [];
 let curMon = null;
@@ -853,7 +904,7 @@ $('btn-dev-info').addEventListener('click', async () => {
   try { await loadDeviceInfo(true); } finally { setBusy(b, false); }
 });
 $('btn-dev-reboot').addEventListener('click', async () => {
-  if (!confirm('确认重启 ESP32？设备会断开几秒后自动重连。')) return;
+  if (!(await confirmModal({ title: '确认重启 ESP32？', body: '设备会断开几秒后自动重连。', okText: '重启设备' }))) return;
   const b = $('btn-dev-reboot');
   setBusy(b, true, '重启中…');
   try {

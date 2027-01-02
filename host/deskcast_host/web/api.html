@@ -198,7 +198,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{
-  "version": "0.3.8",
+  "version": "0.3.9",
   "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
              "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
   "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.3",
@@ -216,10 +216,10 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
     <section id="ws-protocol">
       <h2>WebSocket 协议（设备 ↔ 主机）</h2>
       <div class="endpoint"><span class="method ws">WS</span><span>/ws/device</span></div>
-      <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片。设备 → 主机：</p>
+      <p>ESP32 作为 WebSocket 客户端连接 <code class="inline">ws://&lt;host&gt;:8098/ws/device</code>。文本帧是 JSON 控制/通知，二进制帧是瓦片/JPEG。设备 → 主机：</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
-        <pre class="code">{"type":"hello","proto":1,"fw":"v0.3.3","w":480,"h":320,"rotation":0,"fmt":"rgb565","heap":234896,"rssi":-25,"ip":"192.168.1.50"}
+        <pre class="code">{"type":"hello","proto":2,"rect":1,"fw":"v0.3.5","w":480,"h":320,"rotation":0,"fmt":"rgb565","heap":217000,"rssi":-25,"ip":"192.168.1.50"}
 {"type":"status","heap":238000,"rssi":-25,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -238,7 +238,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
         <pre class="code">u8  type=0x01 | u8 fmt=0(RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved=0
 count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col</pre>
       </div>
-      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 16 块（约 8.2 KB，低于 ESP32 WebSocket 15 KB 上限），按行内连续列打包，设备把连续瓦片合并成一次宽 pushImage。新连接先发 600 块 keyframe（309,000 字节，40 条消息），之后只发变化块。视频模式发送 `[0x03, 0x00, seq_lo, seq_hi] + JPEG` 二进制帧（每帧 ≤ 约 14.8 KB），设备用 LovyanGFX `drawJpg` 整帧解码绘制。</p>
+      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 16 块（约 8.2 KB，低于 ESP32 WebSocket 15 KB 上限），按行内连续列打包，设备把连续瓦片合并成一次宽 pushImage。新连接先发 600 块 keyframe（309,000 字节，40 条消息），之后只发变化块。视频模式发送 `[0x03, 0x00, seq_lo, seq_hi] + JPEG` 整屏帧（每帧 ≤ 约 14.8 KB）；hello 带 `rect:1` 时，清屏帧之后可发 `[0x03, 0x01, seq_lo, seq_hi, x, y, w, h (u16×4)] + JPEG` 裁边帧，仅绘制有效内容矩形（如 16:9 的 480×270@(0,25)），设备用 LovyanGFX `drawJpg` 解码绘制。</p>
     </section>
 
     <section id="device-http">
@@ -246,7 +246,7 @@ count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col<
       <p>ESP32 连上 WiFi 后在局域网监听 80 端口：</p>
       <table class="api">
         <tr><th>方法</th><th>路径</th><th>说明</th></tr>
-        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.2"}</code></td></tr>
+        <tr><td>GET</td><td><code class="inline">/</code></td><td><code class="inline">{"device":"DeskCast","name":"DeskCast","fw":"v0.3.5"}</code></td></tr>
         <tr><td>GET</td><td><code class="inline">/config</code></td><td>名称、固件、主机地址/端口、设备 IP、配网热点名（<code class="inline">ap</code>）</td></tr>
         <tr><td>POST</td><td><code class="inline">/config</code></td><td>请求体 <code class="inline">{"host":"192.168.1.20","port":8098,"name":"DeskCast"}</code>（<code class="inline">name</code>、<code class="inline">rotation</code> 可选；rotation 为 0/90/180/270），保存 NVS；修改 host/port 会立即重连 WebSocket</td></tr>
         <tr><td>POST</td><td><code class="inline">/reboot</code></td><td>返回 <code class="inline">{"ok":true}</code> 后约 200ms 重启设备</td></tr>

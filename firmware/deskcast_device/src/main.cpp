@@ -41,7 +41,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.3.4"
+#define FW_VERSION "v0.3.5"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -53,8 +53,12 @@ static const int PIN_RST  = 17;
 static const int PIN_BL   = 32;
 static const int PIN_BOOT = 0;
 
-// ILI9488 SPI 写入时钟；40MHz 可把整屏刷新从 ~140ms 降到 ~92ms（长杜邦线不稳定时改回 27000000）。
-static const uint32_t SPI_WRITE_HZ = 40000000;
+// ILI9488 SPI 写入时钟；40MHz 整屏约 95ms（实测可靠上限）。
+// 80MHz 虽把写入降到约 49ms，但本机 GRAM 读回校验 99.989% 像素不一致，禁止默认启用；
+// 需要试验时用 -DSPI_WRITE_HZ=... 覆盖并用串口 spitest 自检。
+#ifndef SPI_WRITE_HZ
+#define SPI_WRITE_HZ 40000000
+#endif
 static const int SCR_W = 480;
 static const int SCR_H = 320;
 static const int TILE  = 16;
@@ -124,6 +128,11 @@ static uint16_t runBuf[MAX_RUN_TILES * TILE * TILE] __attribute__((aligned(4)));
 static volatile uint32_t rxTiles = 0;
 static volatile uint32_t rxMsgs = 0;
 static volatile uint16_t lastSeq = 0;
+// JPEG 解码+绘制耗时统计（串口 status 可读，用于对比 SPI 频率/优化效果）
+static volatile uint32_t jpegDrawLastUs = 0;
+static volatile uint32_t jpegDrawMaxUs = 0;
+static volatile uint64_t jpegDrawSumUs = 0;
+static volatile uint32_t jpegDrawCount = 0;
 static volatile bool wsConnected = false;
 static bool wsStarted = false;
 static unsigned long lastStatusMs = 0;
@@ -1032,8 +1041,14 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
         }
         if (valid) {
           lcd.startWrite();
+          uint32_t tDraw = micros();
           bool ok = lcd.drawJpg(jpg, jpgLen, dx, dy, dw, dh);
+          uint32_t drawUs = micros() - tDraw;
           lcd.endWrite();
+          jpegDrawLastUs = drawUs;
+          if (drawUs > jpegDrawMaxUs) jpegDrawMaxUs = drawUs;
+          jpegDrawSumUs += drawUs;
+          jpegDrawCount++;
           lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
           rxMsgs++;
           if (!ok) {
@@ -1058,16 +1073,80 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
 }
 
 // ============================================================ setup / loop
+// 串口自检：写满屏确定性图案后用 MISO 读回 GRAM 逐像素比对，验证 SPI 时钟下信号完整性。
+// 注意会覆盖当前屏幕内容；测试结束后主机会在下一次画面更新时重绘。
+static void runSpiTest() {
+  const int BAND = 16;
+  const int sw = lcd.width();
+  const int sh = lcd.height();
+  uint16_t *src = (uint16_t *)malloc((size_t)sw * BAND * 2);
+  uint16_t *dst = (uint16_t *)malloc((size_t)sw * BAND * 2);
+  if (!src || !dst) {
+    Serial.printf("[SPITEST] malloc failed heap=%u\n", (unsigned)ESP.getFreeHeap());
+    free(src); free(dst);
+    return;
+  }
+  uint32_t total = 0, bad = 0, writeUs = 0;
+  int printed = 0;
+  uint32_t t0 = micros();
+  Serial.printf("[SPITEST] start spi=%uHz %dx%d heap=%u\n",
+                (unsigned)SPI_WRITE_HZ, sw, sh, (unsigned)ESP.getFreeHeap());
+  for (int y = 0; y < sh; y += BAND) {
+    int h = (sh - y < BAND) ? (sh - y) : BAND;
+    for (int yy = 0; yy < h; yy++) {
+      for (int x = 0; x < sw; x++) {
+        int gy = y + yy;
+        uint16_t v = (uint16_t)((x * 97 + gy * 53) ^ ((x ^ gy) * 0x5A5A) ^ ((x * gy) >> 3));
+        src[yy * sw + x] = v;
+      }
+    }
+    uint32_t tw = micros();
+    lcd.startWrite();
+    lcd.pushImage(0, y, sw, h, (const lgfx::rgb565_t *)src);
+    lcd.endWrite();
+    writeUs += micros() - tw;
+    memset(dst, 0, (size_t)sw * h * 2);
+    lcd.readRect(0, y, sw, h, dst);
+    for (int yy = 0; yy < h; yy++) {
+      for (int x = 0; x < sw; x++) {
+        uint16_t exp = src[yy * sw + x];
+        // LovyanGFX 的 ILI9488 SPI 读回路径输出高/低字节与 RGB565 写入顺序相反，比对前交换字节
+        uint16_t got = __builtin_bswap16(dst[yy * sw + x]);
+        total++;
+        if (exp != got) {
+          bad++;
+          if (printed < 8) {
+            Serial.printf("[SPITEST] mismatch (%d,%d) exp=%04X got=%04X raw=%04X\n",
+                          x, y + yy, exp, got, dst[yy * sw + x]);
+            printed++;
+          }
+        }
+      }
+    }
+  }
+  Serial.printf("[SPITEST] done spi=%uHz pixels=%u bad=%u (%.3f%%) write_ms=%u total_ms=%u heap=%u\n",
+                (unsigned)SPI_WRITE_HZ, (unsigned)total, (unsigned)bad,
+                total ? 100.0 * bad / total : 0.0,
+                (unsigned)(writeUs / 1000), (unsigned)((micros() - t0) / 1000),
+                (unsigned)ESP.getFreeHeap());
+  free(src); free(dst);
+}
+
 static void handleSerialCommand(const String &cmd) {
   if (cmd == "portal") {
     if (!portalActive) startPortal();
   } else if (cmd == "reboot") {
     ESP.restart();
   } else if (cmd == "status") {
-    Serial.printf("[DEV] status wifi=%d ps=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u\n",
+    uint32_t drawN = jpegDrawCount;
+    Serial.printf("[DEV] status wifi=%d ps=%d ip=%s rssi=%d heap=%u ws=%d portal=%d rxTiles=%u spi=%uHz drawLast=%uus drawAvg=%uus drawMax=%uus drawN=%u\n",
                   WiFi.status(), (int)WiFi.getSleep(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
                   (unsigned)ESP.getFreeHeap(), wsConnected ? 1 : 0, portalActive ? 1 : 0,
-                  (unsigned)rxTiles);
+                  (unsigned)rxTiles, (unsigned)SPI_WRITE_HZ,
+                  (unsigned)jpegDrawLastUs, drawN ? (unsigned)(jpegDrawSumUs / drawN) : 0u,
+                  (unsigned)jpegDrawMaxUs, (unsigned)drawN);
+  } else if (cmd == "spitest") {
+    runSpiTest();
   } else if (cmd.length()) {
     Serial.printf("[DEV] unknown cmd: %s\n", cmd.c_str());
   }

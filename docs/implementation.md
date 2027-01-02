@@ -1,20 +1,20 @@
 # DeskCast 实现说明（需求 → 实现 → 设计思路）
 
-日期：2027-01-02 ｜ 版本：v0.3.8 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
+日期：2027-01-02 ｜ 版本：v0.3.9 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.3.8）
+## 0. 当前状态快照（v0.3.9）
 
-- 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，整屏理论 ~92ms ≈ 10fps；27MHz 兜底约 140ms/7fps）。触摸引脚已接线但 **v0.3.4 固件不使用**。
-- 固件（`firmware/deskcast_device`，Flash 69.5% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.4`）：
+- 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，实测整屏写入 94–95ms；80MHz 实测 49ms 但 GRAM 校验失败，未启用；27MHz 兜底约 140ms）。触摸引脚已接线但 **v0.3.5 固件不使用**。
+- 固件（`firmware/deskcast_device`，Flash 69.6% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.5`）：
   - 2.4G WiFi STA（NVS 保存 ssid/pass/host/port/name；编译期默认值来自可选 `secrets.h`，仅本地开发用）
   - **BOOT 长按 2.5s 配网门户**：`DeskCast-XXXX` 开放热点 + `http://192.168.4.1` 响应式页面（2.4G 扫描去重排序、密码显示/隐藏、手动 SSID、连接进度/结果）；新配置先放 RAM，**STA 连接成功后才写入 NVS**，失败/取消保留旧 WiFi；成功后保留热点约 1.8 秒再关闭
   - WebSocket 客户端（Links2004，服务端 ping，无客户端心跳）：16×16 RGB565 瓦片（type=0x01）按行合并为宽 `pushImage`；JPEG 整帧（type=0x03）用 `drawJpg` 解码（视频模式；proto 2 支持 fmt=1 裁边帧）
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
-  - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.3.8`；固件 `v0.3.4`）：
+  - 串口调试命令：`status`（含 `spi=...Hz` 与 JPEG 绘制耗时 `drawLast/Avg/Max`）、`spitest`（写满屏图案后 MISO 读回 GRAM 校验，`bad=0` 表示 SPI 信号可靠）、`portal` / `reboot`
+- 主机端（`host/deskcast_host`，版本 `0.3.9`；固件 `v0.3.5`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径、屏幕方向 0/90/180/270° + 水平/垂直镜像）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、亮/暗主题、操作 toast 提示；固件烧录不在 Web 控制台（脚本/设备 `/ota`）
@@ -81,6 +81,7 @@
 - v0.3.6：自动模式运动期锁定整帧 JPEG（1.5 秒保持），消除 JPEG 与局部瓦片交替的条带闪烁/残影；强制 JPEG 静止不空转；换源重置瓦片基线。
 - v0.3.7：JPEG 编码启用最优 Huffman 表（同画质体积约 -12–18%）；断线日志补关闭码。
 - v0.3.8：固件 v0.3.4 支持裁边 JPEG（proto 2，480×270 等有效内容区跳过黑边）与 15 秒 WS 读超时（`-DWEBSOCKETS_TCP_TIMEOUT=15000`）；主机实现 `fit_rect` 裁边发送。
+- v0.3.5 固件（主机 0.3.9）：增加 `SPI_WRITE_HZ` 编译覆盖、`spitest` GRAM 读回自检与 JPEG 绘制耗时统计。80MHz 深度测试实测写入 49ms（40MHz 为 94ms）但 GRAM 153,600 像素中 153,583 不一致（99.989%），判定当前硬件/杜邦线不可靠，**默认保持 40MHz**；60MHz 请求被分频舍入回 40MHz（write_ms 不变）。
 
 ### 1.9 Windows 窗口选择（v0.3.2 修复）
 
@@ -196,7 +197,7 @@ deskcast/
 |---|---|---|
 | D-01 配网（BOOT 触发） | `main.cpp` `startPortal/closePortal/handlePortal*`、`PORTAL_HTML`、`loop()` 门户状态机 | ✅ 长按 BOOT 2.5s/串口 `portal`；暂停 WS/断开 STA 后开热点；扫描去重排序；**成功后写 NVS、失败保留旧配置**；成功页保留 1.8s；实测错误密码失败+旧配置保留、正确保存+重连、干净固件凭 NVS 重连 |
 | D-02 发现/连接 | `setup/loop/startWs` | 🟡 配置 IP 直连 + 断线 3s 重连 + STA 10s 重试；UDP/mDNS 发现 ⏳ |
-| D-03 投影渲染 | `handleTiles()`、`wsEvent()`、`runBuf` | ✅ 瓦片行合并宽 `pushImage`（行优先交错修复）；JPEG `drawJpg`；27MHz SPI |
+| D-03 投影渲染 | `handleTiles()`、`wsEvent()`、`runBuf` | ✅ 瓦片行合并宽 `pushImage`（行优先交错修复）；JPEG `drawJpg`；40MHz SPI（80MHz 当前硬件校验失败，`spitest` 可自检） |
 | D-04 通知显示 | `handleText()` `showToast/dismissToast` | ✅ 96px 中文浮层、超时/BOOT 短按、遮挡跳过 + `refresh_rect` |
 | D-05 声音 | — | ⏳ 喇叭未接 |
 | D-06 页面 | `drawStatus()` + 空闲状态 | 🟡 WiFi/WS/配网状态页；无触摸菜单 |
@@ -237,11 +238,11 @@ deskcast/
 |---|---|---|
 | P-01 WS 传输 | `/ws/device`；文本 JSON + 二进制帧 | ✅ |
 | P-02 握手 | `hello`（含 `fw`）+ `hello_ack` | ✅ |
-| P-03 瓦片/JPEG 帧 | `tiles.py::build_msg/pack_tiles` ↔ `handleTiles`；type=0x03 JPEG ↔ `drawJpg` | ✅ |
+| P-03 瓦片/JPEG 帧 | `tiles.py::build_msg/pack_tiles` ↔ `handleTiles`；type=0x03 fmt=0 整屏 / fmt=1 裁边 JPEG ↔ `drawJpg` | ✅ |
 | P-04 通知 | `notify` + `notify_ack` | ✅ |
 | P-05 控制 | `refresh_rect`；设备 HTTP `/config`、`/reboot`；OTA `/ota` | ✅ |
 | P-06 发现 | — | ⏳ |
-| P-07 版本化 | hello `proto:1` / `fw: v0.3.2` | 🟡 版本显示；不兼容拒绝 ⏳ |
+| P-07 版本化 | hello `proto:2` / `rect:1` / `fw: v0.3.5` | 🟡 版本显示与能力位协商（旧主机 fmt=0 兼容）；不兼容拒绝 ⏳ |
 
 ## 5. 协议与 API 速查
 
@@ -250,7 +251,7 @@ deskcast/
 设备 → 主机：
 
 ```json
-{"type":"hello","proto":1,"fw":"v0.3.2","w":480,"h":320,"fmt":"rgb565","heap":237000,"rssi":-31,"ip":"192.168.1.50"}
+{"type":"hello","proto":2,"rect":1,"fw":"v0.3.5","w":480,"h":320,"rotation":180,"fmt":"rgb565","heap":217000,"rssi":-31,"ip":"192.168.1.50"}
 {"type":"status","heap":239000,"rssi":-30,"rx_tiles":53000,"seq":755}
 {"type":"notify_ack","id":"4d70aeb2","action":"shown"}
 {"type":"notify_ack","id":"4d70aeb2","action":"timeout"}
@@ -272,7 +273,8 @@ u8 0x01 | u8 fmt(0=RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved
 count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row*30 + col；≤16 块/消息，同行连续块由设备合并 pushImage
 
 视频 type=0x03：
-u8 0x03 | u8 0 | u16 seq | JPEG bytes（≤ ~14.8KB，480×320 整帧，LovyanGFX drawJpg 解码）
+- fmt=0：u8 0x03 | u8 0 | u16 seq | JPEG bytes（≤ ~14.8KB，整屏）
+- fmt=1（proto 2）：u8 0x03 | u8 1 | u16 seq | u16 x,y,w,h | JPEG bytes（仅绘制 (x,y,w,h) 内容矩形）
 ```
 
 ### 5.2 HTTP API（主机，Web 控制台使用）
@@ -345,7 +347,7 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 |---|---|
 | 触摸 | 当前版本不启用（已归档分支 `archive/touch-ui-v0.2.3`）；wiring.md 保留接线供参考 |
 | 1080p 整页文字 | 480×320 物理分辨率下整页 1080p 缩放后小字模糊/不可读，属物理限制；看文字请投 480×320 区域/窗口 |
-| 视频帧率 | JPEG 模式约 7–8fps 已接近 27MHz SPI 整屏刷新上限；更高需改硬件/SPI 超频/换屏幕接口 |
+| 视频帧率 | 40MHz SPI 实测整屏写入约 94–95ms（上限 ~10fps），裁边 480×270 的 `drawJpg` 约 82–83ms；高变化视频受 2.4G/lwIP 限制约 8–13fps；80MHz SPI 实测 49ms 但 GRAM 校验 99.989% 像素错误，不可用；更高需换屏/缩短排线/改接口 |
 | 2.4G 网络质量 | ESP32 仅 2.4GHz；本环境 RSSI 强但 ping 延迟 80–125ms/偶发丢包，瓦片大范围更新慢；建议路由器近一点/换干扰小信道 |
 | 提示音（D-05） | 喇叭模块未接、型号未确认 |
 | Windows 实机验证 | 依赖/枚举/打包已修复并由 CI 校验 `win32gui` 导入；真实桌面的窗口抓取与托盘仍建议用户实机确认 |
