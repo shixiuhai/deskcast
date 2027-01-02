@@ -35,7 +35,7 @@ deskcast/
     │   ├── tiles.py              瓦片协议（16×16、RGB565、pack_tiles 行合并）
     │   └── web/                  index.html 控制台 / api.html API 文档 / style.css / theme.js
     ├── tools/test_window.py      480×320 动画测试窗口
-    └── tests/test_deskcast.py    pytest 单元/API 测试（20 项）
+    └── tests/test_deskcast.py    pytest 单元/API 测试（21 项）
 ```
 
 ### 1.1 固件 `src/main.cpp` 结构
@@ -71,7 +71,7 @@ deskcast/
 cd host
 uv venv --python /usr/bin/python3 --system-site-packages --clear .venv   # 或 python3 -m venv
 .venv/bin/pip install -r requirements-dev.txt   # Windows 上会自动安装 pywin32
-.venv/bin/python -m pytest -q tests/test_deskcast.py   # 20 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py   # 21 passed
 ```
 
 Windows 上需要 `pywin32`（已写入 `requirements.txt` 条件依赖）：`pip install -r host/requirements-dev.txt` 即可；CI 在打包前校验 `import win32gui`。
@@ -201,8 +201,8 @@ Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选�
 .venv/bin/python -m deskcast_host notify "构建完成" "耗时 42s" --priority normal --sound ding
 curl -s -X POST http://127.0.0.1:8098/api/notify -H 'Content-Type: application/json' \
   -d '{"app":"DeskCast","title":"测试通知","body":"中文正文","priority":"high","ttl":4000}'
-curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octet-stream' \
-  --data-binary @firmware/deskcast_device/.pio/build/esp32dev/firmware.bin
+# 固件烧录：脚本 / `pio run -t upload`，或直接向设备 HTTP `POST /ota` 上传 firmware.bin
+# （主机端 v0.3.5 起不再提供 /api/ota 代理）
 ```
 
 设备串口 `[OTA] start/received/upload ok, restarting`，重启后 hello 的 `fw` 变为新版本。Linux 桌面通知监听：`--notify-listen`。
@@ -219,7 +219,7 @@ curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octe
 
 ```bash
 cd host
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 20 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 21 passed
 export PLATFORMIO_CORE_DIR=~/.platformio
 pio run -d firmware/deskcast_device
 pio run -d firmware/tft_bringup
@@ -243,12 +243,12 @@ pio run -d firmware/tft_bringup
 
 - `firmware/deskcast_device/src/main.cpp`：`SPI_WRITE_HZ` 默认 `40000000`（40MHz）；若长杜邦线出现花屏/不稳定改为 `27000000`。
 - 瓦片合并：`MAX_RUN_TILES=16`、`stageBuf` 固定行跨度（16 块宽）暂存，flush 时按实际宽度紧凑拷到 `runBuf` 再 `pushImage`；不要在写入过程中改变行跨度。
-- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤10KB、质量下限 25、WS 硬上限 14.8KB）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
+- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片；进入运动期后 `AUTO_JPEG_HOLD_S=1.5s` 内只发整帧 JPEG）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤14KB、质量下限 35、WS 硬上限 14.8KB）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码。
 - 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.5`（等比缩放 + 屏幕方向/旋转/镜像；固件 v0.3.3）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.6`（自动模式运动期锁定整帧 JPEG；固件 v0.3.3）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -271,7 +271,7 @@ gh release upload v0.3.2 \
 - 主机版本：`host/deskcast_host/__init__.py::__version__`；固件：`main.cpp::FW_VERSION`。
 - **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `rm .pio/build/esp32dev/src/main.cpp.o` → `pio run` → 验证 bin 里没有 SSID/密码/主机 IP → 备份为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
 - Windows 构建依赖 `pywin32`：`requirements.txt` 已含条件依赖；CI `host-build (windows-latest)` 会先跑 `python -c "import win32gui"` 再 PyInstaller，自动产出 `deskcast-host.exe`。
-- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 20 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
+- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 21 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
 
 ## 7. 常见故障排查
 

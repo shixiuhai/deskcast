@@ -265,6 +265,68 @@ def test_jpeg_encoding_mode(tmp_path):
         agent.set_encoding("bad")
 
 
+def test_auto_mode_holds_jpeg_without_tile_mixing(tmp_path):
+    """自动模式运动期保持整帧 JPEG；静止保持期结束后小改动才回到瓦片增量。"""
+    class FakeWS:
+        def __init__(self):
+            self.msgs: list[bytes] = []
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.msgs.append(bytes(data))
+
+    def frame_with_tiles(tiles: set[int]) -> Image.Image:
+        arr = np.full((H, W, 3), 20, dtype=np.uint8)
+        for idx in tiles:
+            r, c = divmod(idx, COLS)
+            arr[r * TILE:(r + 1) * TILE, c * TILE:(c + 1) * TILE] = 240
+        return Image.fromarray(arr)
+
+    async def run():
+        agent = Agent(fps=30, settings_path=tmp_path / "deskcast.json")
+        agent.set_encoding("auto", 55)
+        agent.AUTO_JPEG_HOLD_S = 0.15
+        ws = FakeWS()
+        dev = DeviceSession(ws=ws, peer="fake")
+        task = asyncio.create_task(agent._send_loop(dev))
+
+        async def push(tiles: set[int], timeout: float = 1.0) -> bytes:
+            before = len(ws.msgs)
+            img = frame_with_tiles(tiles)
+            agent.latest_img = img
+            agent.latest565 = to565(img)
+            agent.frame_id += 1
+            loop = asyncio.get_running_loop()
+            end = loop.time() + timeout
+            while len(ws.msgs) == before:
+                assert loop.time() < end, "等待发送超时"
+                await asyncio.sleep(0.01)
+            return ws.msgs[-1]
+
+        try:
+            # 首帧快速铺底：JPEG 但不算运动期
+            m0 = await push(set())
+            assert m0[0] == 0x03
+            # 小改动（静态窗口）：保留瓦片增量
+            m1 = await push({0, 1})
+            assert m1[0] == 0x01
+            # 大变化进入运动期：整帧 JPEG
+            m2 = await push(set(range(0, 150)))
+            assert m2[0] == 0x03
+            # 运动保持期内的小变化仍必须是整帧 JPEG，不能夹杂瓦片条带
+            m3 = await push(set(range(0, 150)) | {200, 201})
+            assert m3[0] == 0x03
+            # 保持期结束且画面静止后，小改动回到瓦片
+            await asyncio.sleep(0.2)
+            m4 = await push(set(range(0, 150)) | {200, 201, 300})
+            assert m4[0] == 0x01
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+
+
 def test_http_api(tmp_path):
     agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
     app = create_app(agent)

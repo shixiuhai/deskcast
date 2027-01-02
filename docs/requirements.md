@@ -1,4 +1,4 @@
-# DeskCast 需求设计（v0.3.5）
+# DeskCast 需求设计（v0.3.6）
 
 日期：2027-01-01 ｜ 状态：v0.3.2 已实现（BOOT 配网/NVS 持久化/瓦片+JPEG 投屏/Web 控制台均已实测；触摸 UI 归档到分支 `archive/touch-ui-v0.2.3`，当前版本不启用触摸） ｜ 工作名：**DeskCast**（桌面投屏）
 

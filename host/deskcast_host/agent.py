@@ -298,6 +298,10 @@ class Agent:
             extra = f" {self.window}"
         self.source_mode = mode
         self.source_error = None
+        # 换源后旧画面与新的帧不再对应，必须重置瓦片基线（否则小差异会残留旧画面）
+        for dev in list(self.devices.values()):
+            dev.reset_sent = True
+            dev.force_tiles.clear()
         self.log.add(f"投屏源切换 -> {mode}{extra}")
         return self.status()
 
@@ -322,6 +326,9 @@ class Agent:
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
+                    self.log.add(
+                        f"设备关闭连接 {peer}: code={msg.get('code')} reason={msg.get('reason') or '-'}"
+                    )
                     break
                 text = msg.get("text")
                 if text is not None:
@@ -381,45 +388,89 @@ class Agent:
 
     # 自动模式：一次变化超过多少块瓦片就改用整帧 JPEG（避免慢速 TCP 下从上到下刷屏/幻灯片）
     AUTO_JPEG_TILES = 90
+    # 自动模式进入运动期（整帧 JPEG）后的保持时间：期间每帧有变化就继续整帧 JPEG，
+    # 不夹杂局部瓦片。否则视频/快速滚动时 JPEG 与瓦片增量交替发送，未变化的瓦片仍停在
+    # 上一张 JPEG（压缩残影），变更瓦片又按无损刷新，屏幕上就会出现成片旧画面/条带闪烁。
+    AUTO_JPEG_HOLD_S = 1.5
 
     async def _send_loop(self, dev: DeviceSession) -> None:
         """向设备发送画面：auto 小变化发瓦片、大变化发整帧 JPEG；tiles 只发瓦片；jpeg 强制 JPEG。"""
         last_sent = None
         last_fid = -1
         last_enc = ""
+        jpeg_hold_until = 0.0
         seq = 0
         stat_t = time.time()
         tiles_s = bytes_s = frames_s = 0
+
+        def reset_state() -> None:
+            nonlocal last_sent, last_fid, jpeg_hold_until
+            last_sent = None
+            last_fid = -1
+            jpeg_hold_until = 0.0
+            dev.force_tiles.clear()
+
         try:
             while True:
                 if dev.reset_sent:
                     dev.reset_sent = False
-                    last_sent = None
-                    last_fid = -1
-                    dev.force_tiles.clear()
+                    reset_state()
                 fid = self.frame_id
                 enc = self.encoding
                 if enc != last_enc:
                     last_enc = enc
-                    last_sent = None
-                    dev.force_tiles.clear()
+                    reset_state()
                     self.log.add(f"发送模式 -> {dev.peer}: {enc}")
-                if fid != last_fid and self.latest565 is not None:
+                force_refresh = bool(dev.force_tiles)
+                if (fid != last_fid or force_refresh) and self.latest565 is not None:
                     cur = self.latest565
                     cols = self.canvas_w // TILE
                     rows = self.canvas_h // TILE
-                    use_jpeg = (enc == "jpeg")
+                    total = cols * rows
+                    now = time.time()
+                    use_jpeg = False
                     tiles: list[int] = []
-                    if enc != "jpeg":
-                        tiles = list(range(cols * rows)) if last_sent is None else tile_diff(last_sent, cur)
-                        if dev.force_tiles:
+
+                    if enc == "jpeg":
+                        # 强制 JPEG：只在画面变化（或设备请求补刷）时发送，静止窗口不空转
+                        tiles = list(range(total)) if last_sent is None else tile_diff(last_sent, cur)
+                        if force_refresh:
+                            dev.force_tiles.clear()
+                            use_jpeg = True
+                        elif tiles:
+                            use_jpeg = True
+                    elif enc == "tiles":
+                        tiles = list(range(total)) if last_sent is None else tile_diff(last_sent, cur)
+                        if force_refresh:
                             if last_sent is None:
                                 dev.force_tiles.clear()
                             else:
                                 tiles = sorted(set(tiles) | dev.force_tiles)
                                 dev.force_tiles.clear()
-                        if enc == "auto" and len(tiles) > self.AUTO_JPEG_TILES and self.latest_img is not None:
-                            use_jpeg = True
+                    else:  # auto
+                        initial = last_sent is None
+                        tiles = list(range(total)) if initial else tile_diff(last_sent, cur)
+                        if now < jpeg_hold_until:
+                            # 运动保持期：只发整帧 JPEG；运动持续时续期，静止 1.5 秒后才允许瓦片增量
+                            use_jpeg = bool(tiles or force_refresh)
+                            if force_refresh:
+                                dev.force_tiles.clear()
+                            if len(tiles) > self.AUTO_JPEG_TILES:
+                                jpeg_hold_until = now + self.AUTO_JPEG_HOLD_S
+                        else:
+                            if force_refresh:
+                                if last_sent is None:
+                                    dev.force_tiles.clear()
+                                else:
+                                    tiles = sorted(set(tiles) | dev.force_tiles)
+                                    dev.force_tiles.clear()
+                            if len(tiles) > self.AUTO_JPEG_TILES and self.latest_img is not None:
+                                use_jpeg = True
+                                # 首帧（换源/重连/改方向后）走 JPEG 只是快速铺底，不算运动期，
+                                # 这样静态窗口之后的小改动仍可用瓦片 1:1 增量刷新。
+                                if not initial:
+                                    jpeg_hold_until = now + self.AUTO_JPEG_HOLD_S
+
                     if use_jpeg:
                         img = self.latest_img
                         if img is not None:
@@ -433,7 +484,7 @@ class Agent:
                                 tiles_s += 1
                                 bytes_s += len(msg)
                                 frames_s += 1
-                                last_sent = cur
+                            last_sent = cur
                     else:
                         last_fid = fid
                         if tiles:
@@ -461,6 +512,10 @@ class Agent:
             raise
         except Exception as e:
             reason = str(e) or type(e).__name__
+            code = getattr(e, "code", None)
+            detail = getattr(e, "reason", "")
+            if code is not None:
+                reason += f" (code={code}" + (f", reason={detail}" if detail else "") + ")"
             self.log.add(f"发送中断 {dev.peer}：{reason}", "error")
 
     # -------------------------------------------------------------- notifications
