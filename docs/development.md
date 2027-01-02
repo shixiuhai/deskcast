@@ -35,7 +35,7 @@ deskcast/
     │   ├── tiles.py              瓦片协议（16×16、RGB565、pack_tiles 行合并）
     │   └── web/                  index.html 控制台 / api.html API 文档 / style.css / theme.js
     ├── tools/test_window.py      480×320 动画测试窗口
-    └── tests/test_deskcast.py    pytest 单元/API 测试（15 项）
+    └── tests/test_deskcast.py    pytest 单元/API 测试（16 项）
 ```
 
 ### 1.1 固件 `src/main.cpp` 结构
@@ -71,7 +71,7 @@ deskcast/
 cd host
 uv venv --python /usr/bin/python3 --system-site-packages --clear .venv   # 或 python3 -m venv
 .venv/bin/pip install -r requirements-dev.txt   # Windows 上会自动安装 pywin32
-.venv/bin/python -m pytest -q tests/test_deskcast.py   # 15 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py   # 16 passed
 ```
 
 Windows 上需要 `pywin32`（已写入 `requirements.txt` 条件依赖）：`pip install -r host/requirements-dev.txt` 即可；CI 在打包前校验 `import win32gui`。
@@ -193,7 +193,7 @@ curl -s -X POST http://127.0.0.1:8098/api/encoding -H 'Content-Type: application
 curl -s -X POST http://127.0.0.1:8098/api/encoding -H 'Content-Type: application/json' -d '{"mode":"tiles"}'
 ```
 
-Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选窗口后截图高亮橙色框并显示每 2 秒刷新的窗口实时预览；点「应用投屏」/「投此窗口」后右下角 toast 提示成功。
+Web 控制台：显示器截图每 2 秒自动刷新（拖拽时暂停）；选窗口后截图高亮橙色框并显示每 2 秒刷新的窗口实时预览；点「应用投屏」/「投此窗口」后右下角 toast 提示成功；区域框选支持触屏 Pointer Events，日志保留滚动位置并支持复制，OTA 支持拖拽与进度条。
 
 ### 4.4 通知与 OTA
 
@@ -219,7 +219,7 @@ curl -s -X POST http://127.0.0.1:8098/api/ota -H 'Content-Type: application/octe
 
 ```bash
 cd host
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 15 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 16 passed
 export PLATFORMIO_CORE_DIR=~/.platformio
 pio run -d firmware/deskcast_device
 pio run -d firmware/tft_bringup
@@ -248,7 +248,7 @@ pio run -d firmware/tft_bringup
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.3`（主机端图标更新；固件仍为 v0.3.2）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前版本 `v0.3.4`（Web 控制台/API 文档交互迭代；固件仍为 v0.3.2）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -271,7 +271,7 @@ gh release upload v0.3.2 \
 - 主机版本：`host/deskcast_host/__init__.py::__version__`；固件：`main.cpp::FW_VERSION`。
 - **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `rm .pio/build/esp32dev/src/main.cpp.o` → `pio run` → 验证 bin 里没有 SSID/密码/主机 IP → 备份为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
 - Windows 构建依赖 `pywin32`：`requirements.txt` 已含条件依赖；CI `host-build (windows-latest)` 会先跑 `python -c "import win32gui"` 再 PyInstaller，自动产出 `deskcast-host.exe`。
-- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 15 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
+- 检查清单：`implementation.md` 状态/对照最新；协议同步；`pio run` 不超限；pytest 16 passed；`git grep` 无凭据；根有 MIT LICENSE；README 写明授权；打 tag 并推送。
 
 ## 7. 常见故障排查
 

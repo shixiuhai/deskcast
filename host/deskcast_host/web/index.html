@@ -21,7 +21,7 @@
     <span id="pill-ip" class="pill">IP：-</span>
     <span id="pill-rssi" class="pill">RSSI：-</span>
     <span id="pill-heap" class="pill">Heap：-</span>
-    <span id="pill-fps" class="pill">-</span>
+    <span id="pill-fps" class="pill" title="设备上报帧率 / 发送瓦片数 / 速率">-</span>
   </div>
   <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换亮色/暗色主题">主题</button>
 </header>
@@ -36,11 +36,11 @@
       </div>
     </div>
     <div class="row">
-      <label>ESP32 地址 <input id="dev-addr" placeholder="例如 192.168.1.50" style="width:180px"></label>
-      <button id="btn-connect-device">连接 / 应用</button>
-      <button id="btn-dev-info" class="secondary">刷新设备信息</button>
-      <button id="btn-dev-reboot" class="secondary danger">重启设备</button>
-      <span id="dev-connect-msg" class="muted"></span>
+      <label>ESP32 地址 <input id="dev-addr" class="addr-input" placeholder="例如 192.168.1.50" autocomplete="off" spellcheck="false"></label>
+      <button id="btn-connect-device" type="button" title="把本机地址下发给设备并让设备回连">连接 / 应用</button>
+      <button id="btn-dev-info" class="secondary" type="button">刷新设备信息</button>
+      <button id="btn-dev-reboot" class="secondary danger" type="button">重启设备</button>
+      <span id="dev-connect-msg" class="muted" role="status" aria-live="polite"></span>
     </div>
     <div class="device-grid">
       <div class="info-grid">
@@ -74,9 +74,10 @@
     </div>
     <div class="row">
       <label style="flex:1">窗口 <select id="window" style="flex:1;min-width:160px"></select></label>
-      <button id="btn-window">投此窗口</button>
-      <button id="btn-win-refresh" class="secondary">刷新</button>
+      <button id="btn-window" type="button" disabled>投此窗口</button>
+      <button id="btn-win-refresh" class="secondary" type="button">刷新</button>
     </div>
+    <div id="win-status" class="muted win-status" role="status">正在读取窗口列表…</div>
 
     <div class="shot-bar">
       <span class="muted" id="shot-meta">显示器截图每 2 秒自动刷新</span>
@@ -103,6 +104,10 @@
       <label>W <input id="rw" type="number" value="480"></label>
       <label>H <input id="rh" type="number" value="320"></label>
     </div>
+    <div class="row region-hint-row">
+      <button id="btn-region-reset" class="secondary mini" type="button">重置为 480×320</button>
+      <span class="muted">在截图上拖拽，或直接改坐标，再点「应用投屏」</span>
+    </div>
     <div class="row">
       <label>FPS <input id="fps" type="number" value="10" min="1" max="30" style="width:64px"></label>
       <button class="secondary mini" type="button" data-fps="10">10</button>
@@ -110,15 +115,15 @@
       <button class="secondary mini" type="button" data-fps="20">20</button>
       <button class="secondary mini" type="button" data-fps="30">30</button>
       <label title="自动：小变化用瓦片（文字清晰），大变化/滚动/视频自动整帧 JPEG（不从上到下慢刷）">编码 <select id="encoding-mode"><option value="auto">自动（推荐）</option><option value="tiles">瓦片（最清晰）</option><option value="jpeg">视频（JPEG）</option></select></label>
-      <button id="btn-apply">应用投屏</button>
-      <button id="btn-pattern" class="secondary">切回测试画面</button>
+      <button id="btn-apply" type="button">应用投屏</button>
+      <button id="btn-pattern" class="secondary" type="button">切回测试画面</button>
       <span id="src-state" class="muted"></span>
     </div>
 
     <div class="preview-row">
       <div>
         <div class="muted">小屏当前输出（480×320）</div>
-        <img id="preview" alt="preview">
+        <img id="preview" alt="小屏当前输出预览">
       </div>
       <div class="devbox">
         <div class="muted">设备 / 源状态</div>
@@ -146,7 +151,7 @@
           <option value="alert">alert</option>
           <option value="none">静音</option>
         </select>
-        <button id="btn-notify">发送通知</button>
+        <button id="btn-notify" type="button">发送通知</button>
       </div>
     </div>
     <h3>历史</h3>
@@ -155,15 +160,22 @@
 
   <section class="panel wide">
     <h2>固件 OTA</h2>
-    <div class="row">
-      <input id="ota-file" type="file" accept=".bin">
-      <button id="btn-ota">上传并升级</button>
-      <span id="ota-msg" class="muted"></span>
+    <div class="row ota-row" id="ota-drop">
+      <input id="ota-file" type="file" accept=".bin,application/octet-stream">
+      <button id="btn-ota" type="button" disabled>上传并升级</button>
+      <span id="ota-msg" class="muted" role="status" aria-live="polite">选择 .bin 固件（也可以拖到这里）</span>
     </div>
+    <div id="ota-progress" class="progress" hidden><span id="ota-bar"></span></div>
   </section>
 
   <section class="panel wide">
-    <h2>日志</h2>
+    <div class="h2-row">
+      <h2>日志</h2>
+      <div class="row" style="margin:0">
+        <button id="btn-log-refresh" class="secondary mini" type="button">刷新</button>
+        <button id="btn-log-copy" class="secondary mini" type="button">复制</button>
+      </div>
+    </div>
     <pre id="logs" class="logs"></pre>
   </section>
 </main>
@@ -180,6 +192,16 @@ let selPx = { x: 0, y: 0, w: 0, h: 0 };
 let previewObjUrl = null;
 let winPreviewObjUrl = null;
 let winPreviewBusy = false;
+let winPreviewDirty = false;
+let winPreviewSeq = 0;
+let windowsSig = '';
+let windowsBusy = false;
+let previewBusy = false;
+let notifSig = '';
+let lastDevJson = '';
+let lastLogs = '';
+let otaFile = null;
+let otaBusy = false;
 let addrDirty = false;
 
 async function api(path, opts) {
@@ -212,6 +234,19 @@ function pill(id, text, cls) {
   el.className = 'pill' + (cls ? ' ' + cls : '');
 }
 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function setBusy(btn, busy, busyText) {
+  if (!btn) return;
+  if (busy) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    if (busyText) btn.textContent = busyText;
+  } else {
+    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
+    if (btn.dataset.label) { btn.textContent = btn.dataset.label; delete btn.dataset.label; }
+  }
+}
 
 async function refreshStatus() {
   try {
@@ -222,18 +257,20 @@ async function refreshStatus() {
       pill('pill-ip', 'IP ' + (d.ip || '-'));
       pill('pill-rssi', 'RSSI ' + (d.rssi != null ? d.rssi : '-'));
       pill('pill-heap', 'Heap ' + (d.heap != null ? Math.round(d.heap / 1024) + 'K' : '-'));
-      pill('pill-fps', `${d.fps || 0} 帧/s · ${d.tiles_s || 0} 块/s · ${Math.round((d.bytes_s || 0) / 1024)} KB/s`);
+      pill('pill-fps', `${Math.round(d.fps || 0)} 帧/s · ${d.tiles_s || 0} 块/s · ${Math.round((d.bytes_s || 0) / 1024)} KB/s`);
       if (!addrDirty && !$('dev-addr').value && d.ip) $('dev-addr').value = d.ip;
       const cm = $('dev-connect-msg');
       if (cm.textContent.startsWith('已通知设备连接')) cm.textContent = '设备已上线：' + (d.ip || '-');
-      $('devjson').textContent = JSON.stringify({ device: d, source: s.source, encoding: s.encoding }, null, 2);
+      const txt = JSON.stringify({ device: d, source: s.source, encoding: s.encoding }, null, 2);
+      if (txt !== lastDevJson) { $('devjson').textContent = txt; lastDevJson = txt; }
     } else {
       pill('pill-device', '设备 离线', 'warn');
       pill('pill-ip', 'IP：-');
       pill('pill-rssi', 'RSSI：-');
       pill('pill-heap', 'Heap：-');
       pill('pill-fps', '- 帧/s');
-      $('devjson').textContent = JSON.stringify({ source: s.source, encoding: s.encoding }, null, 2);
+      const txt = JSON.stringify({ source: s.source, encoding: s.encoding }, null, 2);
+      if (txt !== lastDevJson) { $('devjson').textContent = txt; lastDevJson = txt; }
     }
     let srcText = '测试画面';
     if (s.source.mode === 'region') {
@@ -241,13 +278,17 @@ async function refreshStatus() {
     } else if (s.source.mode === 'window') {
       srcText = `窗口「${(s.source.window && (s.source.window.title || s.source.window.id)) || '?'}」`;
     }
-    $('src-state').textContent = '当前：' + srcText
-      + ` · ${s.source.fps}fps` + (s.source.error ? ` · 错误：${s.source.error}` : '');
+    const enc = s.encoding ? ` · 编码 ${s.encoding.mode}${s.encoding.mode !== 'tiles' ? `(q${s.encoding.quality})` : ''}` : '';
+    $('src-state').textContent = '当前：' + srcText + ` · ${s.source.fps}fps` + enc
+      + (s.source.error ? ` · 错误：${s.source.error}` : '');
     if (!userPickedMode) {
       const el = document.querySelector(`input[name=mode][value="${s.source.mode}"]`);
       if (el) el.checked = true;
     }
-    if (s.encoding) $('encoding-mode').value = s.encoding.mode;
+    if (s.encoding) {
+      if (document.activeElement !== $('encoding-mode')) $('encoding-mode').value = s.encoding.mode;
+      $('encoding-mode').dataset.prev = s.encoding.mode;
+    }
     renderNotifs(s.notifications || []);
   } catch (e) {
     pill('pill-device', '服务未连接', 'err');
@@ -255,8 +296,18 @@ async function refreshStatus() {
 }
 
 function renderNotifs(list) {
+  const sig = JSON.stringify(list.map(n => [n.id, n.ts, n.priority, n.title, n.body, n.app]));
+  if (sig === notifSig) return;
+  notifSig = sig;
   const ul = $('notif-list');
   ul.innerHTML = '';
+  if (!list.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无通知';
+    ul.appendChild(li);
+    return;
+  }
   for (const n of list.slice().reverse()) {
     const li = document.createElement('li');
     const t = new Date(n.ts * 1000).toLocaleTimeString();
@@ -276,16 +327,28 @@ function renderNotifs(list) {
   }
 }
 
-async function refreshLogs() {
+async function refreshLogs(manual = false) {
   try {
     const r = await api('/api/logs');
     const pre = $('logs');
-    pre.textContent = r.logs.map(l => `[${l.ts}] ${l.msg}`).join('\n');
-    pre.scrollTop = pre.scrollHeight;
-  } catch (e) {}
+    const txt = (r.logs || []).map(l => `[${l.ts}] ${l.msg}`).join('\n');
+    if (txt === lastLogs) {
+      if (manual) toast(txt ? '日志已是最新' : '暂无日志', 'ok', 1600);
+      return;
+    }
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+    pre.textContent = txt;
+    lastLogs = txt;
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+    if (manual) toast(txt ? '日志已刷新' : '暂无日志', 'ok', 1600);
+  } catch (e) {
+    if (manual) toast('刷新日志失败：' + e.message, 'err');
+  }
 }
 
 async function refreshPreview() {
+  if (previewBusy || document.hidden) return;
+  previewBusy = true;
   try {
     const r = await fetch('/api/preview?t=' + Date.now());
     if (!r.ok) return;
@@ -293,7 +356,10 @@ async function refreshPreview() {
     if (previewObjUrl) URL.revokeObjectURL(previewObjUrl);
     previewObjUrl = URL.createObjectURL(blob);
     $('preview').src = previewObjUrl;
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    previewBusy = false;
+  }
 }
 
 /* ---------------- 显示器 / 截图 / 区域框选（截图每 2 秒自动刷新） ---------------- */
@@ -354,46 +420,67 @@ async function loadWindowPreview() {
   const w = selectedWindow();
   const row = $('win-preview-row');
   if (!w) {
+    winPreviewSeq++;
     row.classList.remove('show');
     return;
   }
-  if (winPreviewBusy) return;
+  if (winPreviewBusy) { winPreviewDirty = true; return; }
   winPreviewBusy = true;
+  winPreviewDirty = false;
+  const seq = ++winPreviewSeq;
   $('win-preview-title').textContent = w.title || ('窗口 ' + w.id);
   $('win-preview-meta').textContent = `${w.width}×${w.height} @ (${w.x},${w.y})`;
   try {
     const r = await fetch(`/api/window/preview?window_id=${encodeURIComponent(w.id)}&t=${Date.now()}`);
+    if (seq !== winPreviewSeq) return;
     if (!r.ok) {
       let reason = 'HTTP ' + r.status;
       try { const j = await r.json(); reason = j.error || reason; } catch (e) {}
       throw new Error(reason);
     }
     const blob = await r.blob();
+    if (seq !== winPreviewSeq) return;
     if (winPreviewObjUrl) URL.revokeObjectURL(winPreviewObjUrl);
     winPreviewObjUrl = URL.createObjectURL(blob);
     $('win-preview').src = winPreviewObjUrl;
     row.classList.add('show');
     $('win-preview-meta').textContent = `${w.width}×${w.height} @ (${w.x},${w.y}) · ${new Date().toLocaleTimeString()}`;
   } catch (e) {
-    row.classList.add('show');
-    $('win-preview-meta').textContent = '窗口抓取失败：' + e.message;
+    if (seq === winPreviewSeq) {
+      row.classList.add('show');
+      $('win-preview-meta').textContent = '窗口抓取失败：' + e.message;
+    }
   } finally {
     winPreviewBusy = false;
+    if (winPreviewDirty) loadWindowPreview();
   }
 }
 
 async function loadWindows(manual = false) {
+  if (windowsBusy) return;
+  if (!manual && document.activeElement === $('window')) return;
+  windowsBusy = true;
   try {
     const r = await api('/api/windows');
-    windows = r.windows || [];
+    const list = r.windows || [];
+    const sig = JSON.stringify(list.map(w => [w.id, w.title, w.x, w.y, w.width, w.height])) + '|' + (r.error || '');
     const sel = $('window');
+    if (!manual && sig === windowsSig) {
+      syncWindowBox();
+      return;
+    }
+    windowsSig = sig;
+    windows = list;
     const keep = sel.value;
     sel.innerHTML = '';
     if (!windows.length) {
       const o = document.createElement('option');
       o.value = '';
-      o.textContent = r.error ? ('窗口枚举失败：' + r.error) : '没有可选窗口（打开一个普通桌面窗口后点刷新）';
+      o.textContent = r.error ? ('窗口枚举失败：' + r.error) : '没有可选窗口（打开普通桌面窗口后点「刷新」）';
       sel.appendChild(o);
+      $('win-preview-row').classList.remove('show');
+      $('btn-window').disabled = true;
+      $('win-status').textContent = r.error ? ('窗口枚举失败：' + r.error) : '没有可选窗口，打开一个普通桌面窗口后点「刷新」';
       if (manual) toast(r.error ? ('窗口枚举失败：' + r.error) : '当前没有可选窗口', r.error ? 'err' : 'warn');
       return;
     }
@@ -401,19 +488,23 @@ async function loadWindows(manual = false) {
       const o = document.createElement('option');
       o.value = w.id;
       o.textContent = `${w.title}  (${w.width}×${w.height} @ ${w.x},${w.y})`;
-      if (w.id === keep) o.selected = true;
       sel.appendChild(o);
     }
-    if (!selectedWindow()) sel.selectedIndex = 0;
+    if (windows.some(w => w.id === keep)) sel.value = keep;
+    else sel.selectedIndex = 0;
+    $('btn-window').disabled = false;
+    $('win-status').textContent = `共 ${windows.length} 个可选窗口 · 下拉选中后用「投此窗口」直接切换`;
     syncWindowBox();
-    if (manual) {
-      toast(`已刷新窗口列表：${windows.length} 个可选窗口`, 'ok');
-      loadWindowPreview();
-    }
+    if (manual) toast(`已刷新窗口列表：${windows.length} 个可选窗口`, 'ok');
+    if (manual || sel.value !== keep) loadWindowPreview();
   } catch (e) {
     $('window').innerHTML = '<option value="">窗口枚举失败</option>';
     $('win-preview-row').classList.remove('show');
+    $('btn-window').disabled = true;
+    $('win-status').textContent = '窗口枚举失败：' + e.message;
     if (manual) toast('窗口枚举失败：' + e.message, 'err');
+  } finally {
+    windowsBusy = false;
   }
 }
 
@@ -465,25 +556,30 @@ $('btn-shot-refresh').addEventListener('click', () => {
   loadShot();
   loadWindowPreview();
 });
-shotEl.addEventListener('mousedown', (e) => {
+shotEl.addEventListener('pointerdown', (e) => {
   if (!curMon) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   const rect = shotEl.getBoundingClientRect();
   const x = clamp(e.clientX - rect.left, 0, rect.width);
   const y = clamp(e.clientY - rect.top, 0, rect.height);
-  drag = { active: true, x0: x, y0: y, rect };
+  drag = { active: true, x0: x, y0: y, rect, pointerId: e.pointerId };
+  try { shotEl.setPointerCapture(e.pointerId); } catch (err) {}
   setSelBox(x, y, 0, 0);
   e.preventDefault();
 });
-window.addEventListener('mousemove', (e) => {
-  if (!drag.active) return;
+shotEl.addEventListener('pointermove', (e) => {
+  if (!drag.active || e.pointerId !== drag.pointerId) return;
   const x = clamp(e.clientX - drag.rect.left, 0, drag.rect.width);
   const y = clamp(e.clientY - drag.rect.top, 0, drag.rect.height);
   setSelBox(Math.min(drag.x0, x), Math.min(drag.y0, y), Math.abs(x - drag.x0), Math.abs(y - drag.y0));
 });
-window.addEventListener('mouseup', () => {
-  if (!drag.active) return;
+function endDrag(e) {
+  if (!drag.active || (e && e.pointerId !== drag.pointerId)) return;
   drag.active = false;
-  if (selPx.w < 5 || selPx.h < 5 || !curMon) return;
+  if (e && shotEl.hasPointerCapture && shotEl.hasPointerCapture(e.pointerId)) {
+    try { shotEl.releasePointerCapture(e.pointerId); } catch (err) {}
+  }
+  if (selPx.w < 5 || selPx.h < 5 || !curMon) { syncSelFromInputs(); return; }
   const rect = drag.rect;
   const sx = curMon.width / rect.width, sy = curMon.height / rect.height;
   $('rx').value = Math.round(curMon.left + selPx.x * sx);
@@ -493,6 +589,15 @@ window.addEventListener('mouseup', () => {
   const radio = document.querySelector('input[name=mode][value="region"]');
   radio.checked = true;
   userPickedMode = true;
+  syncSelFromInputs();
+  toast(`已选区 ${$('rw').value}×${$('rh').value}，点「应用投屏」生效`, 'ok', 2400);
+}
+shotEl.addEventListener('pointerup', endDrag);
+shotEl.addEventListener('pointercancel', (e) => {
+  if (!drag.active || e.pointerId !== drag.pointerId) return;
+  drag.active = false;
+  try { shotEl.releasePointerCapture(e.pointerId); } catch (err) {}
+  syncSelFromInputs();
 });
 
 /* ------------------------------- 投屏源切换（成功后右下角 toast 提示） ------------------------------ */
@@ -501,8 +606,11 @@ function describeSource(body, w) {
   if (body.mode === 'region') return `屏幕区域 ${body.width}×${body.height} @ (${body.left},${body.top})`;
   return `窗口「${(w && w.title) || body.title || body.window_id}」`;
 }
-async function postSource(mode) {
-  const fps = parseInt($('fps').value || '10', 10);
+async function postSource(mode, triggerBtn) {
+  let fps = parseInt($('fps').value || '10', 10);
+  if (!Number.isFinite(fps)) fps = 10;
+  fps = clamp(fps, 1, 30);
+  $('fps').value = fps;
   const body = { mode, fps };
   let picked = null;
   if (mode === 'region') {
@@ -519,45 +627,70 @@ async function postSource(mode) {
     body.window_id = wid;
     body.title = picked ? picked.title : '';
   }
+  if (triggerBtn) setBusy(triggerBtn, true, '处理中…');
   try {
     await api('/api/source', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const radio = document.querySelector(`input[name=mode][value="${mode}"]`);
     if (radio) radio.checked = true;
-    toast(`投屏已切换：${describeSource(body, picked)} · ${Math.min(30, Math.max(1, fps))} fps`, 'ok');
+    toast(`投屏已切换：${describeSource(body, picked)} · ${fps} fps`, 'ok');
     await refreshStatus();
     await refreshLogs();
   } catch (e) {
     toast('切换失败：' + e.message, 'err');
+  } finally {
+    if (triggerBtn) setBusy(triggerBtn, false);
   }
 }
 
 $('btn-apply').addEventListener('click', () => {
   const mode = document.querySelector('input[name=mode]:checked').value;
-  postSource(mode);
+  postSource(mode, $('btn-apply'));
 });
 $('btn-pattern').addEventListener('click', () => {
   document.querySelector('input[name=mode][value="pattern"]').checked = true;
-  postSource('pattern');
+  postSource('pattern', $('btn-pattern'));
 });
 $('btn-window').addEventListener('click', () => {
   const radio = document.querySelector('input[name=mode][value="window"]');
   if (radio) radio.checked = true;
   userPickedMode = true;
-  postSource('window');
+  postSource('window', $('btn-window'));
 });
-$('btn-win-refresh').addEventListener('click', () => loadWindows(true));
-document.querySelectorAll('input[name=mode]').forEach(el => el.addEventListener('change', () => { userPickedMode = true; }));
-['rx', 'ry', 'rw', 'rh'].forEach(id => $(id).addEventListener('change', () => {
+$('btn-win-refresh').addEventListener('click', async () => {
+  const b = $('btn-win-refresh');
+  setBusy(b, true, '刷新中…');
+  try { await loadWindows(true); } finally { setBusy(b, false); }
+});
+$('btn-region-reset').addEventListener('click', () => {
+  if (!+$('rx').value && curMon) $('rx').value = curMon.left;
+  if (!+$('ry').value && curMon) $('ry').value = curMon.top;
+  $('rw').value = 480;
+  $('rh').value = 320;
   const radio = document.querySelector('input[name=mode][value="region"]');
   radio.checked = true;
+  userPickedMode = true;
   syncSelFromInputs();
-}));
+  toast('区域尺寸已重置为 480×320（点「应用投屏」生效）', 'ok', 2400);
+});
+document.querySelectorAll('input[name=mode]').forEach(el => el.addEventListener('change', () => { userPickedMode = true; }));
+['rx', 'ry', 'rw', 'rh'].forEach(id => {
+  $(id).addEventListener('input', () => syncSelFromInputs());
+  $(id).addEventListener('change', () => {
+    const radio = document.querySelector('input[name=mode][value="region"]');
+    radio.checked = true;
+    userPickedMode = true;
+    syncSelFromInputs();
+  });
+});
 document.querySelectorAll('[data-fps]').forEach(btn => btn.addEventListener('click', () => {
   $('fps').value = btn.dataset.fps;
   toast('FPS 设为 ' + btn.dataset.fps + '（点「应用投屏」生效）', 'ok', 2200);
 }));
 $('encoding-mode').addEventListener('change', async () => {
-  const mode = $('encoding-mode').value;
+  const sel = $('encoding-mode');
+  const mode = sel.value;
+  const prev = sel.dataset.prev || 'auto';
+  sel.disabled = true;
   try {
     await api('/api/encoding', {
       method: 'POST',
@@ -573,15 +706,21 @@ $('encoding-mode').addEventListener('change', async () => {
     } else {
       toast('编码：瓦片（文字最清晰）', 'ok');
     }
+    sel.dataset.prev = mode;
+    await refreshStatus();
   } catch (e) {
+    sel.value = prev;
     toast('切换编码模式失败：' + e.message, 'err');
+  } finally {
+    sel.disabled = false;
   }
 });
 
 /* ------------------------------- 通知测试与历史 ----------------------------- */
 $('btn-notify').addEventListener('click', async () => {
+  const btn = $('btn-notify');
   const title = $('n-title').value.trim();
-  if (!title) { toast('请填写通知标题', 'err'); return; }
+  if (!title) { toast('请填写通知标题', 'err'); $('n-title').focus(); return; }
   const body = {
     app: $('n-app').value.trim() || 'DeskCast',
     title,
@@ -589,6 +728,7 @@ $('btn-notify').addEventListener('click', async () => {
     priority: $('n-priority').value,
     sound: $('n-sound').value,
   };
+  setBusy(btn, true, '发送中…');
   try {
     const r = await api('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     $('n-title').value = '';
@@ -597,34 +737,88 @@ $('btn-notify').addEventListener('click', async () => {
     await refreshStatus();
   } catch (e) {
     toast('发送失败：' + e.message, 'err');
+  } finally {
+    setBusy(btn, false);
   }
 });
+['n-title', 'n-body'].forEach((id) => $(id).addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  if (id === 'n-title' && !e.shiftKey) { e.preventDefault(); $('btn-notify').click(); }
+  else if (e.ctrlKey || e.metaKey) { e.preventDefault(); $('btn-notify').click(); }
+}));
 
 /* ----------------------------------- 固件 OTA ----------------------------------- */
+function otaSizeLabel(f) { return `${f.name}（${Math.max(1, Math.round(f.size / 1024))} KB）`; }
+function updateOtaButton() { $('btn-ota').disabled = otaBusy || !otaFile; }
+function setOtaFile(f) {
+  otaFile = f || null;
+  if (otaFile && !/\.bin$/i.test(otaFile.name)) {
+    $('ota-msg').textContent = '只支持 .bin 固件：' + otaFile.name;
+    otaFile = null;
+  } else {
+    $('ota-msg').textContent = otaFile ? ('已选择：' + otaSizeLabel(otaFile)) : '选择 .bin 固件（也可以拖到这里）';
+  }
+  updateOtaButton();
+}
+$('ota-file').addEventListener('change', (e) => setOtaFile(e.target.files[0] || null));
+const otaDrop = $('ota-drop');
+['dragenter', 'dragover'].forEach(ev => otaDrop.addEventListener(ev, (e) => { e.preventDefault(); otaDrop.classList.add('dragover'); }));
+['dragleave', 'drop'].forEach(ev => otaDrop.addEventListener(ev, (e) => { e.preventDefault(); otaDrop.classList.remove('dragover'); }));
+otaDrop.addEventListener('drop', (e) => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) setOtaFile(f);
+});
+function uploadOta(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+      resolve({ status: xhr.status, data });
+    };
+    xhr.send(file);
+  });
+}
 $('btn-ota').addEventListener('click', async () => {
-  const f = $('ota-file').files[0];
-  if (!f) { toast('请选择固件 .bin 文件', 'err'); return; }
+  if (!otaFile) { toast('请选择固件 .bin 文件', 'err'); return; }
+  if (!/\.bin$/i.test(otaFile.name)) { toast('固件文件应为 .bin', 'err'); return; }
+  const f = otaFile;
   if (!confirm(`确认上传固件 ${f.name}（${Math.round(f.size / 1024)} KB）并让设备升级重启？`)) return;
+  otaBusy = true;
+  const btn = $('btn-ota');
+  setBusy(btn, true, '上传中…');
+  $('ota-progress').hidden = false;
+  $('ota-bar').style.width = '0%';
   $('ota-msg').textContent = '上传中…';
   try {
-    const buf = await f.arrayBuffer();
-    const r = await fetch('/api/ota', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: buf,
+    const res = await uploadOta(f, (p) => {
+      const pct = Math.round(p * 100);
+      $('ota-bar').style.width = pct + '%';
+      $('ota-msg').textContent = pct >= 100 ? '上传完成，等待设备写入…' : `上传中 ${pct}%`;
     });
-    const d = await r.json();
-    if (d.ok) {
+    const d = res.data || {};
+    if (res.status >= 200 && res.status < 300 && d.ok) {
       $('ota-msg').textContent = '升级成功，设备正在重启…';
       toast('固件升级成功，设备正在重启', 'ok');
+      otaFile = null;
+      $('ota-file').value = '';
     } else {
-      const reason = d.response || d.detail || r.status;
+      const reason = d.response || d.detail || res.status;
       $('ota-msg').textContent = '升级失败：' + reason;
       toast('固件升级失败：' + reason, 'err');
     }
   } catch (e) {
-    $('ota-msg').textContent = '升级失败：' + e;
+    $('ota-msg').textContent = '升级失败：' + e.message;
     toast('固件升级失败：' + e.message, 'err');
+  } finally {
+    otaBusy = false;
+    setBusy(btn, false);
+    updateOtaButton();
+    $('ota-progress').hidden = true;
   }
 });
 
@@ -643,6 +837,8 @@ function renderDeviceInfo(info, err) {
     $('di-fw').textContent = '-';
     $('di-ip').textContent = '-';
     $('di-host').textContent = '-';
+    $('di-ap').textContent = 'DeskCast-XXXX';
+    $('ap-name').textContent = 'DeskCast-XXXX';
   }
 }
 async function loadDeviceInfo(manual = false) {
@@ -663,14 +859,20 @@ async function loadSettings() {
     if (!$('dev-addr').value && r.device_address) $('dev-addr').value = r.device_address;
     if (r.config_path) $('di-config').textContent = r.config_path;
     if (r.listen_port) $('di-port').textContent = r.listen_port;
-    await loadDeviceInfo(false);
+    if ($('dev-addr').value.trim()) await loadDeviceInfo(false);
   } catch (e) {}
 }
 
 $('dev-addr').addEventListener('input', () => { addrDirty = true; });
-$('btn-dev-info').addEventListener('click', () => loadDeviceInfo(true));
+$('btn-dev-info').addEventListener('click', async () => {
+  const b = $('btn-dev-info');
+  setBusy(b, true, '刷新中…');
+  try { await loadDeviceInfo(true); } finally { setBusy(b, false); }
+});
 $('btn-dev-reboot').addEventListener('click', async () => {
   if (!confirm('确认重启 ESP32？设备会断开几秒后自动重连。')) return;
+  const b = $('btn-dev-reboot');
+  setBusy(b, true, '重启中…');
   try {
     const r = await api('/api/device/reboot', { method: 'POST' });
     toast('已发送重启指令：' + (r.address || '设备重启中'), 'ok');
@@ -679,12 +881,16 @@ $('btn-dev-reboot').addEventListener('click', async () => {
     setTimeout(() => { refreshStatus(); loadDeviceInfo(false); }, 6000);
   } catch (e) {
     toast('重启失败：' + e.message, 'err');
+  } finally {
+    setBusy(b, false);
   }
 });
 $('btn-connect-device').addEventListener('click', async () => {
   const address = $('dev-addr').value.trim();
-  if (!address) { toast('请填写 ESP32 地址（例如 192.168.1.50）', 'err'); return; }
+  if (!address) { toast('请填写 ESP32 地址（例如 192.168.1.50）', 'err'); $('dev-addr').focus(); return; }
   const msg = $('dev-connect-msg');
+  const b = $('btn-connect-device');
+  setBusy(b, true, '连接中…');
   msg.textContent = '正在连接设备…';
   try {
     const r = await api('/api/device/connect', {
@@ -701,6 +907,21 @@ $('btn-connect-device').addEventListener('click', async () => {
   } catch (e) {
     msg.textContent = '连接失败：' + e.message;
     toast('连接设备失败：' + e.message, 'err');
+  } finally {
+    setBusy(b, false);
+  }
+});
+
+/* ---------------------------------- 日志按钮 ----------------------------------- */
+$('btn-log-refresh').addEventListener('click', () => refreshLogs(true));
+$('btn-log-copy').addEventListener('click', async () => {
+  const txt = $('logs').textContent || '';
+  if (!txt) { toast('暂无日志可复制', 'warn'); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast('日志已复制', 'ok', 1800);
+  } catch (e) {
+    toast('复制日志失败：' + e.message, 'err');
   }
 });
 
@@ -711,16 +932,23 @@ loadWindows();
 refreshStatus();
 refreshLogs();
 refreshPreview();
-setInterval(refreshStatus, 1000);
-setInterval(refreshPreview, 1000);
-setInterval(refreshLogs, 2000);
-setInterval(() => loadWindows(false), 6000);
-setInterval(() => loadDeviceInfo(false), 20000);
+setInterval(() => { if (!document.hidden) refreshStatus(); }, 1000);
+setInterval(() => { if (!document.hidden) refreshPreview(); }, 1000);
+setInterval(() => { if (!document.hidden) refreshLogs(); }, 2000);
+setInterval(() => { if (!document.hidden) loadWindows(false); }, 6000);
+setInterval(() => { if (!document.hidden && $('dev-addr').value.trim()) loadDeviceInfo(false); }, 20000);
 setInterval(() => {
   if (document.hidden || drag.active) return;
   loadShot();
   loadWindowPreview();
 }, 2000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  refreshStatus();
+  refreshLogs();
+  refreshPreview();
+  loadShot();
+});
 </script>
 </body>
 </html>

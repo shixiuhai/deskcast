@@ -332,6 +332,21 @@ def test_http_api(tmp_path):
         assert r.status_code == 503
 
 
+def test_web_ui_iteration_markers(tmp_path):
+    """v0.3.4 UI iteration: stable window refresh, logs/OTA feedback, pointer region selection."""
+    agent = Agent(fps=10, settings_path=tmp_path / "deskcast.json")
+    app = create_app(agent)
+    with TestClient(app) as client:
+        page = client.get("/").text
+        for marker in ("win-status", "btn-region-reset", "ota-drop", "ota-progress",
+                       "btn-log-copy", "pointerdown", "setBusy", "document.hidden"):
+            assert marker in page
+        api = client.get("/api-docs").text
+        assert "table-wrap" in api and "IntersectionObserver" in api
+        css = client.get("/style.css").text
+        assert ".table-wrap" in css and ".progress" in css and "touch-action: none" in css
+
+
 @pytest.mark.skipif(platform.system() == "Windows", reason="Linux/X11 source test")
 def test_window_source_missing_window():
     src = WindowSource("999999999", "missing")

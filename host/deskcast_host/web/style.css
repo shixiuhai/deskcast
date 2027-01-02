@@ -161,6 +161,11 @@ input, select, textarea, button {
 }
 input[type=radio] { padding: 0; accent-color: var(--accent); }
 input[type=number] { width: 100%; }
+.addr-input { width: 180px; max-width: 100%; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { border-color: var(--accent); }
+button:disabled, input:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
+button:disabled:hover { background: var(--btn-bg); }
+button.secondary:disabled:hover { background: var(--btn2-bg); }
 textarea { width: 100%; resize: vertical; }
 button {
   cursor: pointer;
@@ -187,7 +192,7 @@ button.secondary:hover { background: var(--panel2); }
   min-height: 60px;
   user-select: none;
 }
-#shot { display: block; width: 100%; height: auto; cursor: crosshair; }
+#shot { display: block; width: 100%; height: auto; cursor: crosshair; touch-action: none; }
 #sel {
   position: absolute;
   border: 2px dashed var(--accent);
@@ -226,6 +231,7 @@ button.secondary:hover { background: var(--panel2); }
 #src-state { margin-top: 6px; font-size: 12px; color: var(--muted); }
 .list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; }
 .list li { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font-size: 13px; }
+.list li.empty { color: var(--muted); text-align: center; }
 .tag {
   display: inline-block;
   font-size: 11px;
@@ -236,6 +242,7 @@ button.secondary:hover { background: var(--panel2); }
   margin-right: 4px;
 }
 .tag.high { background: var(--tag-high-bg); color: var(--tag-high-text); }
+.logs:empty::before { content: "暂无日志"; color: var(--muted); }
 .logs {
   background: var(--panel2);
   border: 1px solid var(--border);
@@ -279,6 +286,7 @@ button.secondary:hover { background: var(--panel2); }
   font-size: 13px;
 }
 .docs-nav a:hover { color: var(--text); background: var(--panel2); }
+.docs-nav a.active { color: var(--text); background: var(--nav-active-bg); font-weight: 600; }
 .docs-body { min-width: 0; }
 .docs-body section {
   background: var(--panel);
@@ -290,7 +298,9 @@ button.secondary:hover { background: var(--panel2); }
 }
 .docs-body h1 { font-size: 20px; margin: 0 0 8px; }
 .docs-body h2 { font-size: 16px; margin: 0 0 10px; }
-.docs-body p { margin: 6px 0; }
+.docs-body p { margin: 6px 0; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; margin: 8px 0; }
+.table-wrap table.api { margin: 0; }
 .docs-body ul { margin: 6px 0; padding-left: 20px; }
 .docs-body li { margin: 3px 0; }
 .endpoint {
@@ -411,3 +421,25 @@ button.mini { padding: 4px 8px; font-size: 12px; }
 .win-preview-row.show { display: flex; }
 .win-preview-row img { width: 240px; max-width: 45%; border: 1px solid var(--border); border-radius: 8px; display: block; }
 .win-preview-row .meta { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+
+/* -------------------------- UI iteration: polish / feedback ------------------ */
+.win-status { margin: 2px 0 4px; }
+.region-hint-row { margin-top: 0; }
+.ota-row { border: 1px dashed var(--border); border-radius: 8px; padding: 9px 10px; transition: border-color .12s, background .12s; }
+.ota-row.dragover { border-color: var(--accent); background: var(--nav-active-bg); }
+.progress { height: 6px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); overflow: hidden; margin-top: 6px; }
+.progress[hidden] { display: none; }
+.progress > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .15s ease-out; }
+@media (max-width: 720px) {
+  .table-wrap table.api { min-width: 560px; }
+}
+@media (max-width: 520px) {
+  .win-preview-row { flex-direction: column; }
+  .win-preview-row img { width: 100%; max-width: 100%; }
+  #preview { max-width: 100%; }
+  .h2-row { flex-wrap: wrap; }
+  .toasts { right: 10px; left: 10px; bottom: 10px; max-width: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+}

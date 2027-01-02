@@ -1,10 +1,10 @@
 # DeskCast 实现说明（需求 → 实现 → 设计思路）
 
-日期：2027-01-01 ｜ 版本：v0.3.2 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
+日期：2027-01-02 ｜ 版本：v0.3.4 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.3.2）
+## 0. 当前状态快照（v0.3.4）
 
 - 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，整屏理论 ~92ms ≈ 10fps；27MHz 兜底约 140ms/7fps）。触摸引脚已接线但 **v0.3.2 固件不使用**。
 - 固件（`firmware/deskcast_device`，Flash 69.4% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.2`）：
@@ -14,13 +14,13 @@
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
   - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.3.3`；固件仍为 `v0.3.2`）：
+- 主机端（`host/deskcast_host`，版本 `0.3.4`；固件仍为 `v0.3.2`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、OTA、亮/暗主题、操作 toast 提示
   - 编码：瓦片模式（清晰）/ JPEG 视频模式（`POST /api/encoding`，自适应降质量保证 ≤14.8KB）
   - 配置文件 `deskcast.json`（当前执行目录）：`device_address`、`fps`、`encoding`、`jpeg_quality`
-  - 单元/接口测试 15 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 单文件，Windows 校验 `win32gui`）
+  - 单元/接口测试 16 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 单文件，Windows 校验 `win32gui`）
 - **触摸 UI 已归档**：v0.2.3（XPT2046 驱动、4 点校准、屏上 WiFi 菜单/键盘/NTP 状态页）完整保存在分支 `archive/touch-ui-v0.2.3` / tag `v0.2.3`；当前版本移除全部触摸代码和右上角按钮。
 
 ## 1. 设计思路
@@ -76,6 +76,7 @@
 - `/api-docs` 覆盖通知、投屏源、编码、设备连接/信息/重启、状态日志、OTA、WebSocket 协议、设备 HTTP 与 curl/Python/JS 示例，代码块可复制。
 - 显示器截图与窗口预览每 2 秒自动刷新（拖拽时暂停截图刷新）；选中窗口在截图上画橙色虚线框；窗口列表加载失败显示具体原因（如 Windows 缺 pywin32）。
 - 所有操作（应用投屏、连接设备、重启、发送通知、OTA、刷新窗口/设备信息、切换编码）即时在右下角 toast 提示成功/失败，不只看日志。
+- v0.3.4：窗口列表未变化不重建下拉；日志保留滚动并支持复制；通知/设备 JSON 仅在变化时更新；OTA 拖拽与进度条；区域框选 Pointer Events；窄屏表格横向滚动与目录高亮。
 
 ### 1.9 Windows 窗口选择（v0.3.2 修复）
 
@@ -178,7 +179,7 @@ deskcast/
     │   ├── pattern.py / tiles.py（tile_diff/pack_tiles/build_msg）
     │   └── web/ index.html / api.html / style.css / theme.js
     ├── tools/test_window.py    480×320 动画测试窗口
-    └── tests/test_deskcast.py  15 项 pytest
+    └── tests/test_deskcast.py  16 项 pytest
 ```
 
 ## 4. 需求 → 实现对照
@@ -315,7 +316,7 @@ cd host
 DISPLAY=:99 .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098
 
 # 测试
-.venv/bin/python -m pytest -q tests/test_deskcast.py   # 15 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py   # 16 passed
 
 # 单文件
 scripts/build_linux.sh        # -> dist/deskcast-host
@@ -331,7 +332,7 @@ scripts/build_linux.sh        # -> dist/deskcast-host
 - **投屏编码**：全屏高变化 480×320 基准窗口（30fps 源）；SPI 40MHz、质量优先 JPEG、默认 auto（v0.3.2）：
   - 瓦片模式：设备端 16 块消息渲染实测 ~3.8ms/条（600 块≈150ms，SPI 上限 ~6.5fps）；受 2.4G 高延迟（ping 平均 80–125ms）+ lwIP 5760B 接收窗口限制，TCP 有效 ~60KB/s → 满屏约 1fps。
   - JPEG 视频/自动大变化（q≥25、优先 ≤10KB）：每帧约 9–12KB，实测持续 **6–8fps**（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），设备 heap 稳定 ~216–225KB；auto 模式滚动页面用整帧 JPEG，一帧覆盖整屏，消除逐行从上到下刷屏。
-- **测试**：`pytest -q host/tests/test_deskcast.py` → **15 passed**（新增编码、设备信息/重启、窗口预览错误、pack_tiles 等）。
+- **测试**：`pytest -q host/tests/test_deskcast.py` → **16 passed**（v0.3.4 新增 Web UI 交互标记与移动端表格回归；既有编码、设备信息/重启、窗口预览错误、pack_tiles 等）。
 - **图标（v0.3.3）**：`host/assets/deskcast.ico`（7 个尺寸 16–256）、`deskcast.png`；Linux 单文件 `/favicon.ico`、`/icon.png` 返回 200；Windows exe 经 pefile 检查包含 `RT_ICON` ×7 + `RT_GROUP_ICON`。
 - **已知环境问题**：测试机有线+无线双网卡同网段同时启用时，到 ESP32 的 TCP 窗口停顿更严重；关闭备用无线后延迟和吞吐改善。
 
