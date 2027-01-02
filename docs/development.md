@@ -9,7 +9,7 @@
 
 | 事项 | 位置 / 命令 |
 |:--|:--|
-| 版本对应 | 主机端 `0.4.0`；设备固件 `v0.3.5`；WebSocket 协议 `proto 2`（hello 带 `"rect":1`，兼容旧 `fmt=0`） |
+| 版本对应 | 主机端 `0.4.1`；设备固件 `v0.3.5`；WebSocket 协议 `proto 2`（hello 带 `"rect":1`，兼容旧 `fmt=0`） |
 | 主机端环境 | `cd host && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt` |
 | 主机端测试 | `.venv/bin/python -m pytest -q tests/test_deskcast.py` → 23 passed |
 | 启动主机端 | `.venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098`；浏览器开 `http://127.0.0.1:8098/` |
@@ -271,12 +271,12 @@ pio run -d firmware/tft_bringup
 - **80MHz SPI 深度测试结论（2026-01-02，当前硬件/杜邦线）**：用 `-DSPI_WRITE_HZ=80000000` 编译后，串口 `spitest` 写满屏确定性图案并经 MISO 读回 GRAM：写入耗时从 94ms 降到 49ms，但 **153,600 像素中 153,583 像素不一致（99.989%）**，JPEG 绘制耗时约 68ms 但画面数据错误；60MHz 请求被 ESP32 时钟分频舍入回 40MHz（write_ms 仍 95ms，bad=0）。因此固件默认保持 40MHz，禁止默认启用 80MHz；换短排线/不同屏模组后可改 `-DSPI_WRITE_HZ=80000000` 并用 `spitest` 复测，`bad=0` 才可用。
 - **串口诊断**：`status` 输出 `spi=...Hz drawLast/Avg/Max=...us drawN=...`，用于对比不同 SPI 频率/优化；`spitest` 做写读回校验（会覆盖画面）。40MHz 基线实测：全屏 `pushImage` 写 94ms，全屏 `drawJpg` 约 97–98ms，裁边 480×270 约 82–83ms。
 - 瓦片合并：`MAX_RUN_TILES=16`、`stageBuf` 固定行跨度（16 块宽）暂存，flush 时按实际宽度紧凑拷到 `runBuf` 再 `pushImage`；不要在写入过程中改变行跨度。
-- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动整帧 JPEG，否则瓦片；进入运动期后 `AUTO_JPEG_HOLD_S=1.5s` 内只发整帧 JPEG）；`_encode_jpeg` 质量优先（默认 q55、优先 ≤14KB、质量下限 35、WS 硬上限 14.8KB，`optimize=True` 最优 Huffman 表）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码；hello `rect=1` 时主机先发整屏帧清屏再发 480×270 等内容矩形裁边帧。
+- 编码模式：`agent.py` 默认 `auto`（变化 >`AUTO_JPEG_TILES=90` 块自动走 JPEG，局部变化外接矩形 ≤60% 内容区时发 `fmt=1` ROI 补丁，进入运动期 `AUTO_JPEG_HOLD_S=1.5s` 内只发 JPEG）；`_encode_jpeg` 画质优先（默认/上限 q90、优先 ≤15KB、单帧硬上限 15.3KB，`optimize=True` 最优 Huffman 表）；固件 `wsEvent` type=0x03 用 `lcd.drawJpg` 解码；hello `rect=1` 时主机先发整屏帧清屏再发 480×270 等内容矩形裁边帧。
 - 方案对比/实测数据/后续方向（UDP 快路径、加大 lwIP TCP 窗口、行带 JPEG 解码等）见 [implementation.md §1.12](implementation.md#112-投屏性能与压缩方案调研与取舍v031)。
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前代码版本：主机端 `v0.4.0`、固件 `v0.3.5`（裁边 JPEG proto 2 + 15s WS 超时 + 串口诊断）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前代码版本：主机端 `v0.4.1`、固件 `v0.3.5`（裁边 JPEG proto 2 + 15s WS 超时 + 串口诊断）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -286,8 +286,8 @@ cd deskcast
 git status
 git add -A && git commit -m "feat(firmware): ..."
 git push origin main
-# 发布 tag 以主机版本为准（CURRENT=v0.4.0）：
-CURRENT=v0.4.0
+# 发布 tag 以主机版本为准（CURRENT=v0.4.1）：
+CURRENT=v0.4.1
 git tag "$CURRENT" && git push origin "$CURRENT"
 gh release create "$CURRENT" --title "DeskCast $CURRENT" --notes-file /tmp/release-notes.md
 gh release upload "$CURRENT" \
@@ -335,7 +335,7 @@ gh release upload "$CURRENT" \
 ## 8. 交接清单
 
 - **硬件**：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI 屏（显示 9 针接线见 [wiring.md](wiring.md)）；触摸硬件已接线但固件不启用（归档分支 `archive/touch-ui-v0.2.3`）；喇叭未接。
-- **项目位置**：仓库根目录；版本对应见 `CHANGELOG.md`（当前主机 `0.4.0` / 固件 `v0.3.5`）。
+- **项目位置**：仓库根目录；版本对应见 `CHANGELOG.md`（当前主机 `0.4.1` / 固件 `v0.3.5`）。
 - **本地敏感文件**：`firmware/deskcast_device/include/secrets.h`（0600，不入库）；设备 NVS 保存 WiFi/主机/旋转/设备名；公开 Release 固件不带 secrets。
 - **运行服务**：主机端 `.venv/bin/python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面用 `--no-tray` 并另起 Xvfb（窗口抓取需要 X11 + `xdotool`）。
 - **配置**：启动目录 `deskcast.json`（device_address / fps / encoding / jpeg_quality / rotation / mirror_h / mirror_v）；设备 HTTP `GET /config` 可查当前 fw/name/host/port/rotation/w/h。

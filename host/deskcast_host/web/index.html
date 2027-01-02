@@ -749,7 +749,7 @@ $('encoding-mode').addEventListener('change', async () => {
     await api('/api/encoding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode, quality: 55 }),
+      body: JSON.stringify({ mode }),
     });
     if (mode === 'auto') {
       $('fps').value = 30;

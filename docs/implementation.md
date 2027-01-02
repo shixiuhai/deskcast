@@ -1,10 +1,10 @@
 # DeskCast 实现说明（需求 → 实现 → 设计思路）
 
-日期：2027-01-02 ｜ 版本：v0.4.0 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
+日期：2027-01-02 ｜ 版本：v0.4.1 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.4.0）
+## 0. 当前状态快照（v0.4.1）
 
 - 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，实测整屏写入 94–95ms；80MHz 实测 49ms 但 GRAM 校验失败，未启用；27MHz 兜底约 140ms）。触摸引脚已接线但 **v0.3.5 固件不使用**。
 - 固件（`firmware/deskcast_device`，Flash 69.6% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.5`）：
@@ -14,11 +14,11 @@
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
   - 串口调试命令：`status`（含 `spi=...Hz` 与 JPEG 绘制耗时 `drawLast/Avg/Max`）、`spitest`（写满屏图案后 MISO 读回 GRAM 校验，`bad=0` 表示 SPI 信号可靠）、`portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.4.0`；固件 `v0.3.5`）：
+- 主机端（`host/deskcast_host`，版本 `0.4.1`；固件 `v0.3.5`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径、屏幕方向 0/90/180/270° + 水平/垂直镜像）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、亮/暗主题、操作 toast 提示；固件烧录不在 Web 控制台（脚本/设备 `/ota`）
-  - 编码：瓦片模式（清晰）/ JPEG 视频模式（`POST /api/encoding`，自适应降质量保证 ≤14.8KB）
+  - 编码：瓦片模式（清晰）/ JPEG 视频模式（`POST /api/encoding`，画质优先，默认 q90，自适应降质量保证 ≤15.3KB，局部 ROI 补丁）
   - 配置文件 `deskcast.json`（当前执行目录）：`device_address`、`fps`、`encoding`、`jpeg_quality`
   - 单元/接口测试 23 项通过；GitHub Actions CI（固件构建 + pytest + Linux/Windows 单文件，Windows 校验 `win32gui`）
 - **触摸 UI 已归档**：v0.2.3（XPT2046 驱动、4 点校准、屏上 WiFi 菜单/键盘/NTP 状态页）完整保存在分支 `archive/touch-ui-v0.2.3` / tag `v0.2.3`；当前版本移除全部触摸代码和右上角按钮。
@@ -39,7 +39,7 @@
 ### 1.3 视频模式（JPEG）
 
 - 大范围高变化画面（视频/动画）走瓦片会发送 ~309KB/帧；ESP32 lwIP 默认 TCP 接收窗口只有 5760B，叠加 2.4G 高延迟时 TCP 吞吐受限（实测有效 ~60KB/s，整帧瓦片约 1fps）。
-- 质量策略（v0.3.5 起）：默认 JPEG 质量 55；从请求质量每档降 5，优先 ≤14KB，质量下限 35；35 档仍超过 WebSocket 单帧上限 14.8KB 才继续降到能装入单帧（v0.3.2 的 ≤10KB/下限 25 会把画面压出明显块状，已废弃）。
+- 质量策略（v0.4.1 起，画质优先）：默认 JPEG 质量 90（上限 90），从请求质量每档降 5，优先 ≤15KB，单帧硬上限 15.3KB（ESP32 WebSocket 15,360B 内留余量，fmt=1 头 12B）；若高画质档超限自动逐档降低到能装入单帧；旧配置中遗留的 `jpeg_quality:55`（无 `quality_policy:2` 标记）自动升级到 90。实测 480×270 局部动画帧 q90 约 9.0–9.2KB（q55 约 5.0–5.2KB）。
 - 自动模式（v0.3.2 起默认；v0.3.6/v0.4.0 修正）：主机对每帧算变化瓦片数，≤90 块走瓦片（文字清晰、小更新低流量）；>90 块（滚动/翻页/视频）改走 JPEG；进入运动期保持 `AUTO_JPEG_HOLD_S = 1.5s`，期间不再混入局部瓦片。proto 2 设备下若变化瓦片的 16px 对齐外接矩形面积 ≤ 内容区面积 60%，只发送该矩形的 `fmt=1` 局部 JPEG 补丁（`ROI_MAX_AREA_RATIO=0.6`），只重绘变化区域；外接矩形过大回退裁边整帧 JPEG；换源/重连/改方向后首帧仍整屏清屏。全屏高变化视频仍受 SPI 写入时间限制（480×270 约 83ms）。
 - 二进制消息 `[0x03, 0, seq_lo, seq_hi] + JPEG`（整屏）；proto 2 追加 `fmt=1`：`[0x03, 1, seq_lo, seq_hi, x,y,w,h(u16×4)] + JPEG`（只绘制内容矩形）。固件 `lcd.drawJpg()`（LovyanGFX 内置 TJpgD，~3.9KB 工作池）整帧解码直写，外层 `startWrite/endWrite` 批处理事务。实测全屏高变化基准约 6–8fps（受 2.4G 延迟/TCP 窗口影响；40MHz SPI 整屏上限约 10fps），数据量约 9–11KB/帧。
 - 主机端编码模式三种：`auto`（默认，小变化瓦片/大变化 JPEG）、`tiles`（强制瓦片，最清晰）、`jpeg`（强制 JPEG）；API `/api/encoding` 与 Web 控制台下拉可随时切换；切回瓦片时主机自动重发全屏 keyframe。
@@ -81,9 +81,10 @@
 - v0.3.6：自动模式运动期锁定整帧 JPEG（1.5 秒保持），消除 JPEG 与局部瓦片交替的条带闪烁/残影；强制 JPEG 静止不空转；换源重置瓦片基线。
 - v0.3.7：JPEG 编码启用最优 Huffman 表（同画质体积约 -12–18%）；断线日志补关闭码。
 - v0.3.8：固件 v0.3.4 支持裁边 JPEG（proto 2，480×270 等有效内容区跳过黑边）与 15 秒 WS 读超时（`-DWEBSOCKETS_TCP_TIMEOUT=15000`）；主机实现 `fit_rect` 裁边发送。
+- v0.4.1：JPEG 默认 q90、优先 ≤15KB、硬上限 15.3KB，旧配置 q55 自动升级；Web 切换编码不再覆盖质量。
 - v0.4.0：自动模式局部 JPEG 补丁（ROI）：变化瓦片 >90 且 16px 对齐外接矩形 ≤ 内容区 60% 时只发该矩形 `fmt=1` JPEG，只重绘变化区；新增 ROI 回归（23 passed）。
 - v0.3.9：Web 重启确认改自定义模态弹窗；新增文档导航、CONTRIBUTING、交接速览与发布清单。
-- v0.3.5 固件（主机 v0.4.0）：增加 `SPI_WRITE_HZ` 编译覆盖、`spitest` GRAM 读回自检与 JPEG 绘制耗时统计。80MHz 深度测试实测写入 49ms（40MHz 为 94ms）但 GRAM 153,600 像素中 153,583 不一致（99.989%），判定当前硬件/杜邦线不可靠，**默认保持 40MHz**；60MHz 请求被分频舍入回 40MHz（write_ms 不变）。
+- v0.3.5 固件（主机 v0.4.1）：增加 `SPI_WRITE_HZ` 编译覆盖、`spitest` GRAM 读回自检与 JPEG 绘制耗时统计。80MHz 深度测试实测写入 49ms（40MHz 为 94ms）但 GRAM 153,600 像素中 153,583 不一致（99.989%），判定当前硬件/杜邦线不可靠，**默认保持 40MHz**；60MHz 请求被分频舍入回 40MHz（write_ms 不变）。
 
 ### 1.9 Windows 窗口选择（v0.3.2 修复）
 
@@ -123,7 +124,7 @@
 | WebP / HEVC / H.264 | 更小 | 压缩率高 | ESP32 无硬件解码、库和 RAM 不现实；不做 |
 | UDP 快路径 / 加大 lwIP TCP 窗口 | — | 可突破 TCP 5760B 窗口与延迟限制 | 需重编 Arduino 预编译 lwIP 或切 IDF（窗口 64KB），UDP 需丢包/重传/时序设计；列为后续研究方向 |
 
-**取舍**：默认瓦片模式保证页面文字清晰；播放视频时勾选「视频模式（JPEG）」：默认 q45、质量下限 25、优先 ≤10KB、硬上限 14.8KB（WS 单帧 15KB），不为了速度把画质压到明显块状；SPI 默认 40MHz 提升整屏刷新上限，若长杜邦线在 40MHz 出现花屏/不稳定，把 `main.cpp` 的 `SPI_WRITE_HZ` 改回 `27000000`。`1080p→480×320` 小字看不清是物理分辨率问题，需投 480×320 区域/窗口（1:1）。
+**取舍**：默认瓦片模式保证页面文字清晰；视频/大变化走 JPEG：默认 q90、优先 ≤15KB、硬上限 15.3KB（WS 单帧 15,360B 内留余量，`optimize=True`），局部变化用 `fmt=1` ROI 补丁；SPI 默认 40MHz（实测可靠上限，80MHz 当前硬件校验失败，见 §1.12 与开发指南 §4.6），若长杜邦线在 40MHz 出现花屏/不稳定可降到 27MHz。`1080p→480×320` 小字看不清是物理分辨率问题，需投 480×320 区域/窗口（1:1）。
 
 ## 2. 架构图
 
@@ -275,7 +276,7 @@ u8 0x01 | u8 fmt(0=RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved
 count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row*30 + col；≤16 块/消息，同行连续块由设备合并 pushImage
 
 视频 type=0x03：
-- fmt=0：u8 0x03 | u8 0 | u16 seq | JPEG bytes（≤ ~14.8KB，整屏）
+- fmt=0：u8 0x03 | u8 0 | u16 seq | JPEG bytes（≤ ~15.3KB，整屏）
 - fmt=1（proto 2）：u8 0x03 | u8 1 | u16 seq | u16 x,y,w,h | JPEG bytes（仅绘制 (x,y,w,h) 内容矩形）
 ```
 
@@ -291,7 +292,7 @@ count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row*30 + col；
 | GET | `/api/window/preview?window_id=<id>` | 窗口当前画面 PNG 480×320（失败 503 JSON） |
 | GET | `/api/preview` | 当前 480×320 输出预览 JPEG |
 | POST | `/api/source` | pattern / region / window 切换（含 fps） |
-| POST | `/api/encoding` | `{"mode":"tiles"|"jpeg","quality":40}` 切换编码 |
+| POST | `/api/encoding` | `{"mode":"tiles"|"jpeg","quality":90}` 切换编码（quality 可省略保留当前；默认 90） |
 | POST | `/api/notify` | 推送通知 |
 | GET | `/api/notifications` / `/api/logs` | 历史 / 内存日志 |
 | GET | `/api/settings` | 设备地址、监听端口、配置文件路径 |

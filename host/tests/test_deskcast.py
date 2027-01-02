@@ -252,9 +252,13 @@ def test_device_info_and_reboot(tmp_path):
 def test_jpeg_encoding_mode(tmp_path):
     cfg_path = tmp_path / "deskcast.json"
     agent = Agent(fps=5, settings_path=cfg_path)
+    assert agent.jpeg_quality == 90
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"jpeg_quality": 55}), encoding="utf-8")
+    assert Agent(fps=5, settings_path=legacy).jpeg_quality == 90  # 旧默认 55 自动升级
     img = Image.new("RGB", (W, H), (10, 20, 30))
     data = Agent._encode_jpeg(img, 55)
-    assert data is not None and data[:2] == b"\xff\xd8" and len(data) <= 14800
+    assert data is not None and data[:2] == b"\xff\xd8" and len(data) <= 15300
     st = agent.set_encoding("jpeg", 35)
     assert st["encoding"] == {"mode": "jpeg", "quality": 35}
     saved = load_settings(cfg_path)

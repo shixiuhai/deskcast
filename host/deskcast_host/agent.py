@@ -83,7 +83,16 @@ class Agent:
         self.encoding = str(self._settings.get("encoding") or "auto")
         if self.encoding not in ("auto", "tiles", "jpeg"):
             self.encoding = "auto"
-        self.jpeg_quality = max(10, min(90, int(self._settings.get("jpeg_quality") or 55)))
+        saved_q = self._settings.get("jpeg_quality")
+        if saved_q is None:
+            q = 90
+        else:
+            q = int(saved_q)
+            # 兼容旧版配置：v0.4.0 及以前默认 55（切换编码时固定写入），
+            # 没有新质量策略标记时自动升级到高画质默认 90。
+            if int(self._settings.get("quality_policy") or 1) < 2 and q == 55:
+                q = 90
+        self.jpeg_quality = max(10, min(90, q))
         if fps is None:
             fps = int(self._settings.get("fps") or 10)
         self.fps = max(1, min(30, int(fps)))
@@ -159,10 +168,11 @@ class Agent:
         if mode not in ("auto", "tiles", "jpeg"):
             raise ValueError("encoding must be 'auto', 'tiles' or 'jpeg'")
         if quality is not None:
-            self.jpeg_quality = max(10, min(85, int(quality)))
+            self.jpeg_quality = max(10, min(90, int(quality)))
         self.encoding = mode
         self._settings["encoding"] = mode
         self._settings["jpeg_quality"] = self.jpeg_quality
+        self._settings["quality_policy"] = 2
         save_settings(self._settings, self.settings_path)
         self.log.add(f"编码模式 -> {mode}" + (f"（JPEG q{self.jpeg_quality}）" if mode == "jpeg" else ""))
         return self.status()
@@ -248,14 +258,14 @@ class Agent:
         }
 
     @staticmethod
-    def _encode_jpeg(img: Image.Image, quality: int, prefer_bytes: int = 14000,
-                     hard_limit: int = 14800) -> bytes | None:
-        """整帧 JPEG 编码（画质优先，避免页面刷新压成残影；optimize 生成最优 Huffman 表，同质量体积约小 12–18%）。
+    def _encode_jpeg(img: Image.Image, quality: int, prefer_bytes: int = 15000,
+                     hard_limit: int = 15300) -> bytes | None:
+        """整帧 JPEG 编码（画质优先；optimize 生成最优 Huffman 表，同质量体积约小 12–18%）。
 
-        规则：从请求质量（默认 55）每档降 5，尽量保留画质：直到 hard_limit
-        之前都不主动多降；只有请求质量本身超单帧上限才逐档尝试，质量下限 35
-        （3.5 寸屏文字/细线足够清晰）；若 35 档仍超过 14.8KB 才继续降到能装进
-        WebSocket 单帧，防止整帧发送失败。
+        规则：从请求质量（默认 90，质量上限 90）每档降 5，优先选不超过 prefer_bytes
+        的最高质量；若都超过 prefer_bytes 但最低到 35 仍 ≤ hard_limit 则用 35 档；
+        35 档仍超 hard_limit 才继续降到能装进 WebSocket 单帧（ESP32 库上限 15,360B，
+        fmt=1 头部 12B，故 JPEG 硬上限取 15,300B 留出余量），防止整帧发送失败。
         """
         q_hi = max(35, min(90, int(quality)))
         data = None

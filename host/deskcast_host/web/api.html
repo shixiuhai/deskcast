@@ -120,16 +120,16 @@ curl -X POST http://127.0.0.1:8098/api/notify \
   -d '{"mode":"pattern","fps":10}'</pre>
       </div>
       <div class="endpoint"><span class="method post">POST</span><span>/api/encoding</span></div>
-      <p>默认「自动（auto）」：小变化只发 16×16 瓦片（静态文字清晰）；一次变化超过 90 块瓦片（滚动/翻页/视频）自动改发整帧 JPEG（≤14.8 KB，二进制帧 type=0x03），避免慢速 TCP 下从上到下刷屏，质量优先（默认 q55、优先 ≤10KB、质量下限 25）。也可强制 `tiles`（最清晰）或 `jpeg`（视频）。</p>
+      <p>默认「自动（auto）」：小变化只发 16×16 瓦片（静态文字清晰）；一次变化超过 90 块瓦片（滚动/翻页/视频）自动改发 JPEG（≤15.3 KB，二进制帧 type=0x03）；变化集中在局部（外接矩形 ≤ 内容区 60%）时只发该矩形的 `fmt=1` 局部 JPEG 补丁，铺满全屏时发整帧/裁边 JPEG。画质优先：默认 q90、优先 ≤15KB、质量上限 90、单帧硬上限 15.3KB（`optimize=True`）。也可强制 `tiles`（最清晰）或 `jpeg`（视频）。</p>
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">curl -X POST http://127.0.0.1:8098/api/encoding \
-  -H 'Content-Type: application/json' -d '{"mode":"auto","quality":55}'
+  -H 'Content-Type: application/json' -d '{"mode":"auto"}'
 // 强制瓦片（最清晰）/ 强制 JPEG
 curl -X POST http://127.0.0.1:8098/api/encoding \
   -H 'Content-Type: application/json' -d '{"mode":"tiles"}'
 curl -X POST http://127.0.0.1:8098/api/encoding \
-  -H 'Content-Type: application/json' -d '{"mode":"jpeg","quality":55}'</pre>
+  -H 'Content-Type: application/json' -d '{"mode":"jpeg","quality":90}'</pre>
       </div>
       <p>相关接口：</p>
       <table class="api">
@@ -198,7 +198,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
       <div class="code-wrap">
         <button class="copy-btn" type="button">复制</button>
         <pre class="code">{
-  "version": "0.4.0",
+  "version": "0.4.1",
   "source": {"mode": "pattern", "region": {"monitor": 1, "left": 0, "top": 0, "width": 480, "height": 320},
              "window": {"id": "", "title": ""}, "fps": 10, "error": null, "frame_id": 120},
   "devices": [{"peer": "192.168.1.50:51234", "ip": "192.168.1.50", "fw": "v0.3.3",
@@ -238,7 +238,7 @@ curl -X POST http://127.0.0.1:8098/api/encoding \
         <pre class="code">u8  type=0x01 | u8 fmt=0(RGB565) | u16 seq | u16 count | u8 tile_size=16 | u8 reserved=0
 count × { u16 tile_index | u8[512] RGB565 }     // tile_index = row * 30 + col</pre>
       </div>
-      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 16 块（约 8.2 KB，低于 ESP32 WebSocket 15 KB 上限），按行内连续列打包，设备把连续瓦片合并成一次宽 pushImage。新连接先发 600 块 keyframe（309,000 字节，40 条消息），之后只发变化块。视频模式发送 `[0x03, 0x00, seq_lo, seq_hi] + JPEG` 整屏帧（每帧 ≤ 约 14.8 KB）；hello 带 `rect:1` 时，清屏帧之后可发 `[0x03, 0x01, seq_lo, seq_hi, x, y, w, h (u16×4)] + JPEG` 裁边帧，仅绘制有效内容矩形（如 16:9 的 480×270@(0,25)），设备用 LovyanGFX `drawJpg` 解码绘制。</p>
+      <p>480×320 共 30×20 = 600 块，每块 16×16 像素（512 字节 RGB565）；每条消息最多 16 块（约 8.2 KB，低于 ESP32 WebSocket 15 KB 上限），按行内连续列打包，设备把连续瓦片合并成一次宽 pushImage。新连接先发 600 块 keyframe（309,000 字节，40 条消息），之后只发变化块。视频模式发送 `[0x03, 0x00, seq_lo, seq_hi] + JPEG` 整屏帧（每帧 ≤ 约 15.3 KB）；hello 带 `rect:1` 时，清屏帧之后可发 `[0x03, 0x01, seq_lo, seq_hi, x, y, w, h (u16×4)] + JPEG` 裁边帧，仅绘制有效内容矩形（如 16:9 的 480×270@(0,25)），设备用 LovyanGFX `drawJpg` 解码绘制。</p>
     </section>
 
     <section id="device-http">
