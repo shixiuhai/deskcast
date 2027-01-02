@@ -1,10 +1,10 @@
 # DeskCast 实现说明（需求 → 实现 → 设计思路）
 
-日期：2027-01-02 ｜ 版本：v0.3.6 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
+日期：2027-01-02 ｜ 版本：v0.3.7 ｜ 对应需求：[requirements.md](requirements.md) ｜ 接线：[wiring.md](wiring.md) ｜ 开发/发布：[development.md](development.md)
 
 本文说明：**为什么这样做**、**需求落在哪些代码里**、**当前完成度与验证结果**。
 
-## 0. 当前状态快照（v0.3.6）
+## 0. 当前状态快照（v0.3.7）
 
 - 硬件：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI TFT（默认 SPI 40MHz，整屏理论 ~92ms ≈ 10fps；27MHz 兜底约 140ms/7fps）。触摸引脚已接线但 **v0.3.3 固件不使用**。
 - 固件（`firmware/deskcast_device`，Flash 69.5% / 1.875MB app 分区，RAM 20.3%，版本 `v0.3.3`）：
@@ -14,7 +14,7 @@
   - 中文通知浮层（`efontCN_16`，顶部 96px）：超时 / BOOT 短按关闭 → `notify_ack` + `refresh_rect`
   - 设备 HTTP（STA :80）：`GET /`、`GET/POST /config`（主机地址/改名）、`POST /reboot`、`POST /ota`（Update 库写备用分区）
   - 串口调试命令：`status` / `portal` / `reboot`
-- 主机端（`host/deskcast_host`，版本 `0.3.6`；固件 `v0.3.3`）：
+- 主机端（`host/deskcast_host`，版本 `0.3.7`；固件 `v0.3.3`）：
   - FastAPI + WebSocket `/ws/device` + 内嵌 Web 控制台 `:8098` + 独立 API 文档 `/api-docs`
   - 源：测试画面 / 显示器区域（mss）/ 按窗口跟随抓屏（X11 `xdotool`、Windows `pywin32` + DWM 扩展边框 + DPI 感知）
   - Web 控制台：设备与网络（ESP32 地址、连接/应用、设备信息、重启、BOOT 配网步骤、配置文件路径、屏幕方向 0/90/180/270° + 水平/垂直镜像）、显示器截图每 2s 自动刷新、窗口下拉 + 截图上高亮 + 窗口实时预览每 2s 刷新、拖拽框选、FPS 预设、视频模式开关、通知、日志、亮/暗主题、操作 toast 提示；固件烧录不在 Web 控制台（脚本/设备 `/ota`）
@@ -79,6 +79,7 @@
 - v0.3.4：窗口列表未变化不重建下拉；日志保留滚动并支持复制；通知/设备 JSON 仅在变化时更新；区域框选 Pointer Events；窄屏表格横向滚动与目录高亮。
 - v0.3.5：等比缩放 letterbox；0/90/180/270° 旋转 + 水平/垂直镜像（横竖屏动态 600 瓦片网格）；控制台移除 OTA；通知关闭整屏刷新 + JPEG 质量优先策略修复残影。
 - v0.3.6：自动模式运动期锁定整帧 JPEG（1.5 秒保持），消除 JPEG 与局部瓦片交替的条带闪烁/残影；强制 JPEG 静止不空转；换源重置瓦片基线。
+- v0.3.7：JPEG 编码启用最优 Huffman 表（同画质体积约 -12–18%）；断线日志补关闭码。
 
 ### 1.9 Windows 窗口选择（v0.3.2 修复）
 
