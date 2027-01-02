@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import platform
@@ -22,6 +23,7 @@ from deskcast_host.sources import (
     PatternSource,
     SourceError,
     WindowSource,
+    fit_rect,
     fit_to_canvas,
     list_monitors,
 )
@@ -263,6 +265,59 @@ def test_jpeg_encoding_mode(tmp_path):
     assert st["encoding"]["mode"] == "tiles"
     with pytest.raises(ValueError):
         agent.set_encoding("bad")
+
+
+def test_fit_rect_and_cropped_jpeg_protocol(tmp_path):
+    """proto 2 设备：首帧整屏清屏，之后 16:9 内容按 480x270 矩形裁边 JPEG 发送。"""
+    assert fit_rect(1920, 1080, 480, 320) == (0, 25, 480, 270)
+    assert fit_rect(1080, 1920, 480, 320) == (150, 0, 180, 320)
+    assert fit_rect(640, 480, 480, 320) == (26, 0, 427, 320)
+    assert fit_rect(480, 320, 480, 320) == (0, 0, 480, 320)
+
+    class FakeWS:
+        def __init__(self):
+            self.msgs: list[bytes] = []
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.msgs.append(bytes(data))
+
+    async def run():
+        agent = Agent(fps=30, settings_path=tmp_path / "deskcast.json")
+        agent.set_encoding("auto", 55)
+        ws = FakeWS()
+        dev = DeviceSession(ws=ws, peer="fake")
+        dev.hello = {"ip": "192.168.1.50", "rect": 1, "proto": 2, "fw": "v0.3.4"}
+        task = asyncio.create_task(agent._send_loop(dev))
+        loop = asyncio.get_running_loop()
+
+        async def push(color, timeout: float = 1.0) -> bytes:
+            before = len(ws.msgs)
+            img = Image.new("RGB", (W, H), color)
+            agent.latest_img = img
+            agent.latest565 = to565(img)
+            agent.latest_rect = (0, 25, 480, 270)
+            agent.frame_id += 1
+            end = loop.time() + timeout
+            while len(ws.msgs) == before:
+                assert loop.time() < end, "等待发送超时"
+                await asyncio.sleep(0.01)
+            return ws.msgs[-1]
+
+        try:
+            m0 = await push((20, 20, 20))
+            assert m0[0] == 0x03 and m0[1] == 0, "首帧必须整屏 JPEG 清屏"
+            m1 = await push((200, 60, 30))
+            assert m1[0] == 0x03 and m1[1] == 1, "后续帧走裁边 JPEG fmt=1"
+            x, y, w, h = struct.unpack_from("<HHHH", m1, 4)
+            assert (x, y, w, h) == (0, 25, 480, 270)
+            decoded = Image.open(io.BytesIO(m1[12:]))
+            assert decoded.size == (480, 270)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
 
 
 def test_auto_mode_holds_jpeg_without_tile_mixing(tmp_path):

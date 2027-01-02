@@ -107,6 +107,20 @@ def _run(cmd: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
+def fit_rect(sw: int, sh: int, width: int = W, height: int = H) -> tuple[int, int, int, int]:
+    """等比缩放后在画布中的有效内容矩形 (x, y, w, h)，与 fit_to_canvas 完全一致。"""
+    width = max(1, int(width))
+    height = max(1, int(height))
+    sw = max(1, int(sw))
+    sh = max(1, int(sh))
+    if (sw, sh) == (width, height):
+        return (0, 0, width, height)
+    scale = min(width / sw, height / sh)
+    nw = max(1, min(width, int(round(sw * scale))))
+    nh = max(1, min(height, int(round(sh * scale))))
+    return ((width - nw) // 2, (height - nh) // 2, nw, nh)
+
+
 def fit_to_canvas(img: Image.Image, width: int = W, height: int = H,
                   bg: tuple[int, int, int] = (0, 0, 0)) -> Image.Image:
     """等比缩放并居中放到 width×height 画布，空白处用 bg 补边（不拉伸）。
@@ -120,14 +134,12 @@ def fit_to_canvas(img: Image.Image, width: int = W, height: int = H,
     sw, sh = src.size
     if (sw, sh) == (width, height):
         return src
-    scale = min(width / sw, height / sh)
-    nw = max(1, min(width, int(round(sw * scale))))
-    nh = max(1, min(height, int(round(sh * scale))))
+    x, y, nw, nh = fit_rect(sw, sh, width, height)
     resized = src.resize((nw, nh), Image.BICUBIC)
     if (nw, nh) == (width, height):
         return resized
     canvas = Image.new("RGB", (width, height), bg)
-    canvas.paste(resized, ((width - nw) // 2, (height - nh) // 2))
+    canvas.paste(resized, (x, y))
     return canvas
 
 
@@ -168,10 +180,12 @@ class PatternSource:
         self.n = 0
         self.canvas_w = int(canvas_w)
         self.canvas_h = int(canvas_h)
+        self.content_rect = fit_rect(W, H, self.canvas_w, self.canvas_h)
 
     def set_canvas(self, width: int, height: int) -> None:
         self.canvas_w = int(width)
         self.canvas_h = int(height)
+        self.content_rect = fit_rect(W, H, self.canvas_w, self.canvas_h)
 
     def grab(self) -> Image.Image:
         img = make_pattern_frame(time.time(), self.n)
@@ -198,13 +212,17 @@ class RegionSource:
         self.canvas_w = int(canvas_w)
         self.canvas_h = int(canvas_h)
         self._sct: list = []
+        self.content_rect = fit_rect(self.rect["width"], self.rect["height"], self.canvas_w, self.canvas_h)
 
     def set_canvas(self, width: int, height: int) -> None:
         self.canvas_w = int(width)
         self.canvas_h = int(height)
+        self.content_rect = fit_rect(self.rect["width"], self.rect["height"], self.canvas_w, self.canvas_h)
 
     def grab(self) -> Image.Image:
-        return _sct_grab(self.rect, self._sct, self.canvas_w, self.canvas_h)
+        img = _sct_grab(self.rect, self._sct, self.canvas_w, self.canvas_h)
+        self.content_rect = fit_rect(self.rect["width"], self.rect["height"], self.canvas_w, self.canvas_h)
+        return img
 
     def close(self) -> None:
         _close_sct(self._sct)
@@ -229,10 +247,12 @@ class WindowSource:
         self._sct: list = []
         self._geom: dict | None = None
         self._geom_at = 0.0
+        self.content_rect = (0, 0, self.canvas_w, self.canvas_h)
 
     def set_canvas(self, width: int, height: int) -> None:
         self.canvas_w = int(width)
         self.canvas_h = int(height)
+        self.content_rect = (0, 0, self.canvas_w, self.canvas_h)
 
     def _geometry(self) -> dict:
         system = platform.system()
@@ -271,6 +291,8 @@ class WindowSource:
         if self._geom is None or now - self._geom_at > 0.25:
             self._geom = self._geometry()
             self._geom_at = now
+        self.content_rect = fit_rect(self._geom["width"], self._geom["height"],
+                                     self.canvas_w, self.canvas_h)
         return _sct_grab(self._geom, self._sct, self.canvas_w, self.canvas_h)
 
     def close(self) -> None:

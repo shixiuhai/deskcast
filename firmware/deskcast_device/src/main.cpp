@@ -41,7 +41,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "v0.3.3"
+#define FW_VERSION "v0.3.4"
 #endif
 
 static const int PIN_SCK  = 18;
@@ -990,7 +990,7 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
     IPAddress ip = WiFi.localIP();
     char hello[220];
     snprintf(hello, sizeof(hello),
-             "{\"type\":\"hello\",\"proto\":1,\"fw\":\"" FW_VERSION "\",\"w\":%d,\"h\":%d,\"rotation\":%u,\"fmt\":\"rgb565\","
+             "{\"type\":\"hello\",\"proto\":2,\"rect\":1,\"fw\":\"" FW_VERSION "\",\"w\":%d,\"h\":%d,\"rotation\":%u,\"fmt\":\"rgb565\","
              "\"heap\":%u,\"rssi\":%d,\"ip\":\"%u.%u.%u.%u\"}",
              (int)lcd.width(), (int)lcd.height(), (unsigned)cfg.rotation,
              (unsigned)ESP.getFreeHeap(), WiFi.RSSI(), ip[0], ip[1], ip[2], ip[3]);
@@ -1003,17 +1003,43 @@ static void wsEvent(WStype_t type, uint8_t *payload, size_t length) {
   } else if (type == WStype_BIN) {
     // 二进制帧 type=0x03 是视频模式整帧 JPEG；type=0x01 是 RGB565 瓦片。
     if (length > 4 && payload[0] == 0x03) {
-      // Video mode: JPEG frame [0x03, fmt=0, u16 seq] + JPEG bytes (<= ~14.8 KB).
+      // Video mode JPEG：fmt=0 整屏 [0x03,0,seq(u16)] + JPEG；
+      // fmt=1 内容矩形（proto 2）[0x03,1,seq(u16),x,y,w,h(u16 ×4)] + JPEG，
+      // 只解码/绘制有效内容区，黑边保持不刷，SPI 写入量按比例减少。
       if (!toastActive) {
-        lcd.startWrite();
-        bool ok = lcd.drawJpg(payload + 4, length - 4, 0, 0,
-                              (int32_t)lcd.width(), (int32_t)lcd.height());
-        lcd.endWrite();
-        lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
-        rxMsgs++;
-        if (!ok) {
-          Serial.println("[DEV] drawJpg failed -> request full refresh");
-          requestRefreshRect(0, 0, lcd.width(), lcd.height());
+        uint8_t fmt = payload[1];
+        const uint8_t *jpg = payload + 4;
+        size_t jpgLen = length - 4;
+        int32_t dx = 0, dy = 0, dw = lcd.width(), dh = lcd.height();
+        bool valid = true;
+        if (fmt == 1) {
+          if (length < 12) {
+            valid = false;
+          } else {
+            dx = (int32_t)payload[4] | ((int32_t)payload[5] << 8);
+            dy = (int32_t)payload[6] | ((int32_t)payload[7] << 8);
+            dw = (int32_t)payload[8] | ((int32_t)payload[9] << 8);
+            dh = (int32_t)payload[10] | ((int32_t)payload[11] << 8);
+            jpg = payload + 12;
+            jpgLen = length - 12;
+            if (dw <= 0 || dh <= 0 || dx < 0 || dy < 0 ||
+                dx + dw > (int32_t)lcd.width() || dy + dh > (int32_t)lcd.height()) {
+              valid = false;
+            }
+          }
+        } else if (fmt != 0) {
+          valid = false;
+        }
+        if (valid) {
+          lcd.startWrite();
+          bool ok = lcd.drawJpg(jpg, jpgLen, dx, dy, dw, dh);
+          lcd.endWrite();
+          lastSeq = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
+          rxMsgs++;
+          if (!ok) {
+            Serial.println("[DEV] drawJpg failed -> request full refresh");
+            requestRefreshRect(0, 0, lcd.width(), lcd.height());
+          }
         }
       }
     } else {

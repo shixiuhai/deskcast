@@ -102,6 +102,7 @@ class Agent:
         self.source_error: str | None = None
         self.latest_img: Image.Image | None = None
         self.latest565 = None
+        self.latest_rect: tuple[int, int, int, int] | None = None
         self.frame_id = -1
         self.frame_count = 0
         self.devices: dict[int, DeviceSession] = {}
@@ -125,8 +126,16 @@ class Agent:
                 if self.mirror_v:
                     img = ImageOps.flip(img)
                 arr = to565(img)
+                rect = getattr(self.source, "content_rect", None) or (0, 0, self.canvas_w, self.canvas_h)
+                try:
+                    x, y, rw, rh = (int(v) for v in rect)
+                except (TypeError, ValueError):
+                    x, y, rw, rh = 0, 0, self.canvas_w, self.canvas_h
+                if x < 0 or y < 0 or rw <= 0 or rh <= 0 or x + rw > self.canvas_w or y + rh > self.canvas_h:
+                    x, y, rw, rh = 0, 0, self.canvas_w, self.canvas_h
                 self.latest_img = img
                 self.latest565 = arr
+                self.latest_rect = (x, y, rw, rh)
                 self.frame_id += 1
                 self.frame_count += 1
                 if self.source_error:
@@ -222,6 +231,7 @@ class Agent:
                 setter(new_w, new_h)
         self.latest_img = None
         self.latest565 = None
+        self.latest_rect = None
         self.frame_id += 1
         for dev in list(self.devices.values()):
             dev.reset_sent = True
@@ -402,12 +412,20 @@ class Agent:
         seq = 0
         stat_t = time.time()
         tiles_s = bytes_s = frames_s = 0
+        # 裁边 JPEG（proto 2）：只在有效内容矩形内绘制，跳过黑边像素；
+        # 换源/重连/改方向/通知浮层关闭后先发一帧整屏 JPEG 清屏，再切裁边帧。
+        need_full_frame = True
+        last_rect_sent: tuple[int, int, int, int] | None = None
+        rect_logged = False
 
         def reset_state() -> None:
-            nonlocal last_sent, last_fid, jpeg_hold_until
+            nonlocal last_sent, last_fid, jpeg_hold_until, need_full_frame, last_rect_sent, rect_logged
             last_sent = None
             last_fid = -1
             jpeg_hold_until = 0.0
+            need_full_frame = True
+            last_rect_sent = None
+            rect_logged = False
             dev.force_tiles.clear()
 
         try:
@@ -424,12 +442,15 @@ class Agent:
                 force_refresh = bool(dev.force_tiles)
                 if (fid != last_fid or force_refresh) and self.latest565 is not None:
                     cur = self.latest565
+                    rect = self.latest_rect or (0, 0, self.canvas_w, self.canvas_h)
                     cols = self.canvas_w // TILE
                     rows = self.canvas_h // TILE
                     total = cols * rows
                     now = time.time()
                     use_jpeg = False
                     tiles: list[int] = []
+                    if last_rect_sent is not None and rect != last_rect_sent:
+                        need_full_frame = True
 
                     if enc == "jpeg":
                         # 强制 JPEG：只在画面变化（或设备请求补刷）时发送，静止窗口不空转
@@ -475,15 +496,33 @@ class Agent:
                         img = self.latest_img
                         if img is not None:
                             last_fid = fid
-                            jpg = await asyncio.to_thread(self._encode_jpeg, img, self.jpeg_quality)
+                            if force_refresh:
+                                need_full_frame = True
+                            full = (0, 0, self.canvas_w, self.canvas_h)
+                            rect_capable = bool(dev.hello.get("rect"))
+                            use_rect = rect_capable and rect != full and not need_full_frame
+                            x, y, rw, rh = rect
+                            encode_img = img.crop((x, y, x + rw, y + rh)) if use_rect else img
+                            jpg = await asyncio.to_thread(self._encode_jpeg, encode_img, self.jpeg_quality)
                             if jpg:
                                 seq = (seq + 1) & 0xFFFF
-                                msg = bytes((0x03, 0, seq & 0xFF, (seq >> 8) & 0xFF)) + jpg
+                                if use_rect:
+                                    head = bytes((0x03, 1, seq & 0xFF, (seq >> 8) & 0xFF)) + b"".join(
+                                        int(v).to_bytes(2, "little") for v in (x, y, rw, rh)
+                                    )
+                                    if not rect_logged:
+                                        rect_logged = True
+                                        self.log.add(f"裁边 JPEG {rw}x{rh}@({x},{y}) -> {dev.peer}")
+                                else:
+                                    head = bytes((0x03, 0, seq & 0xFF, (seq >> 8) & 0xFF))
+                                msg = head + jpg
                                 async with dev.send_lock:
                                     await dev.ws.send_bytes(msg)
                                 tiles_s += 1
                                 bytes_s += len(msg)
                                 frames_s += 1
+                                last_rect_sent = rect
+                                need_full_frame = False
                             last_sent = cur
                     else:
                         last_fid = fid
@@ -496,6 +535,8 @@ class Agent:
                                 tiles_s += len(batch)
                                 bytes_s += len(msg)
                             frames_s += 1
+                            last_rect_sent = rect
+                            need_full_frame = False
                             if last_sent is None:
                                 self.log.add(f"keyframe -> {dev.peer}: {len(tiles)} tiles / {bytes_s} B")
                         last_sent = cur
