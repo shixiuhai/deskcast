@@ -402,6 +402,34 @@ class Agent:
     # 不夹杂局部瓦片。否则视频/快速滚动时 JPEG 与瓦片增量交替发送，未变化的瓦片仍停在
     # 上一张 JPEG（压缩残影），变更瓦片又按无损刷新，屏幕上就会出现成片旧画面/条带闪烁。
     AUTO_JPEG_HOLD_S = 1.5
+    # 自动模式下，变化瓦片外接矩形面积 ≤ 内容区面积 * 该比例时改发局部矩形 JPEG 补丁，
+    # 只重绘变化区域（利用 proto 2 fmt=1），避免为局部变化整屏重刷造成闪烁/掉帧。
+    ROI_MAX_AREA_RATIO = 0.6
+
+    @staticmethod
+    def _tile_bbox(tiles: list[int], cols: int, rows: int) -> tuple[int, int, int, int] | None:
+        """返回变化瓦片的 16px 对齐外接矩形 (x, y, w, h)；空列表返回 None。"""
+        if not tiles:
+            return None
+        min_r = rows
+        max_r = -1
+        min_c = cols
+        max_c = -1
+        for idx in tiles:
+            r, c = divmod(int(idx), cols)
+            if r < 0 or r >= rows or c < 0 or c >= cols:
+                continue
+            if r < min_r:
+                min_r = r
+            if r > max_r:
+                max_r = r
+            if c < min_c:
+                min_c = c
+            if c > max_c:
+                max_c = c
+        if max_r < 0:
+            return None
+        return (min_c * TILE, min_r * TILE, (max_c - min_c + 1) * TILE, (max_r - min_r + 1) * TILE)
 
     async def _send_loop(self, dev: DeviceSession) -> None:
         """向设备发送画面：auto 小变化发瓦片、大变化发整帧 JPEG；tiles 只发瓦片；jpeg 强制 JPEG。"""
@@ -417,15 +445,17 @@ class Agent:
         need_full_frame = True
         last_rect_sent: tuple[int, int, int, int] | None = None
         rect_logged = False
+        roi_logged = False
 
         def reset_state() -> None:
-            nonlocal last_sent, last_fid, jpeg_hold_until, need_full_frame, last_rect_sent, rect_logged
+            nonlocal last_sent, last_fid, jpeg_hold_until, need_full_frame, last_rect_sent, rect_logged, roi_logged
             last_sent = None
             last_fid = -1
             jpeg_hold_until = 0.0
             need_full_frame = True
             last_rect_sent = None
             rect_logged = False
+            roi_logged = False
             dev.force_tiles.clear()
 
         try:
@@ -449,6 +479,7 @@ class Agent:
                     now = time.time()
                     use_jpeg = False
                     tiles: list[int] = []
+                    initial = last_sent is None
                     if last_rect_sent is not None and rect != last_rect_sent:
                         need_full_frame = True
 
@@ -469,7 +500,6 @@ class Agent:
                                 tiles = sorted(set(tiles) | dev.force_tiles)
                                 dev.force_tiles.clear()
                     else:  # auto
-                        initial = last_sent is None
                         tiles = list(range(total)) if initial else tile_diff(last_sent, cur)
                         if now < jpeg_hold_until:
                             # 运动保持期：只发整帧 JPEG；运动持续时续期，静止 1.5 秒后才允许瓦片增量
@@ -492,6 +522,17 @@ class Agent:
                                 if not initial:
                                     jpeg_hold_until = now + self.AUTO_JPEG_HOLD_S
 
+                    auto_roi = None
+                    if (enc == "auto" and use_jpeg and tiles and not initial
+                            and not force_refresh and not need_full_frame
+                            and self.latest_img is not None and dev.hello.get("rect")):
+                        bbox = self._tile_bbox(tiles, cols, rows)
+                        if bbox is not None:
+                            content_area = max(1, rect[2] * rect[3])
+                            bbox_area = bbox[2] * bbox[3]
+                            if bbox_area < content_area and bbox_area <= int(content_area * self.ROI_MAX_AREA_RATIO):
+                                auto_roi = bbox
+
                     if use_jpeg:
                         img = self.latest_img
                         if img is not None:
@@ -500,17 +541,37 @@ class Agent:
                                 need_full_frame = True
                             full = (0, 0, self.canvas_w, self.canvas_h)
                             rect_capable = bool(dev.hello.get("rect"))
+                            target = rect
                             use_rect = rect_capable and rect != full and not need_full_frame
-                            x, y, rw, rh = rect
+                            if not use_rect:
+                                target = full
+                            if auto_roi is not None:
+                                target = auto_roi
+                                use_rect = True
+                            x, y, rw, rh = target
                             encode_img = img.crop((x, y, x + rw, y + rh)) if use_rect else img
                             jpg = await asyncio.to_thread(self._encode_jpeg, encode_img, self.jpeg_quality)
+                            if jpg is None and auto_roi is not None:
+                                # 局部补丁编码失败（极少见）→ 回退到内容矩形/整屏帧
+                                auto_roi = None
+                                target = rect
+                                use_rect = rect_capable and rect != full and not need_full_frame
+                                if not use_rect:
+                                    target = full
+                                x, y, rw, rh = target
+                                encode_img = img.crop((x, y, x + rw, y + rh)) if use_rect else img
+                                jpg = await asyncio.to_thread(self._encode_jpeg, encode_img, self.jpeg_quality)
                             if jpg:
                                 seq = (seq + 1) & 0xFFFF
                                 if use_rect:
                                     head = bytes((0x03, 1, seq & 0xFF, (seq >> 8) & 0xFF)) + b"".join(
                                         int(v).to_bytes(2, "little") for v in (x, y, rw, rh)
                                     )
-                                    if not rect_logged:
+                                    if auto_roi is not None:
+                                        if not roi_logged:
+                                            roi_logged = True
+                                            self.log.add(f"局部 JPEG {rw}x{rh}@({x},{y}) -> {dev.peer}")
+                                    elif not rect_logged:
                                         rect_logged = True
                                         self.log.add(f"裁边 JPEG {rw}x{rh}@({x},{y}) -> {dev.peer}")
                                 else:

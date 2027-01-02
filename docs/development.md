@@ -9,9 +9,9 @@
 
 | 事项 | 位置 / 命令 |
 |:--|:--|
-| 版本对应 | 主机端 `0.3.9`；设备固件 `v0.3.5`；WebSocket 协议 `proto 2`（hello 带 `"rect":1`，兼容旧 `fmt=0`） |
+| 版本对应 | 主机端 `0.4.0`；设备固件 `v0.3.5`；WebSocket 协议 `proto 2`（hello 带 `"rect":1`，兼容旧 `fmt=0`） |
 | 主机端环境 | `cd host && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt` |
-| 主机端测试 | `.venv/bin/python -m pytest -q tests/test_deskcast.py` → 22 passed |
+| 主机端测试 | `.venv/bin/python -m pytest -q tests/test_deskcast.py` → 23 passed |
 | 启动主机端 | `.venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098`；浏览器开 `http://127.0.0.1:8098/` |
 | 固件编译 | `cd firmware/deskcast_device && pio run`；产物 `.pio/build/esp32dev/firmware.bin` |
 | 固件烧录 | `pio run -t upload`（CP2102 `/dev/ttyUSB0`，esptool 自动进 bootloader）；或见 §3.1 的干净构建步骤 |
@@ -55,7 +55,7 @@ deskcast/
     │   ├── tiles.py              瓦片协议（16×16、RGB565、pack_tiles 行合并）
     │   └── web/                  index.html 控制台 / api.html API 文档 / style.css / theme.js
     ├── tools/test_window.py      480×320 动画测试窗口
-    └── tests/test_deskcast.py    pytest 单元/API 测试（22 项）
+    └── tests/test_deskcast.py    pytest 单元/API 测试（23 项）
 ```
 
 ### 1.1 固件 `src/main.cpp` 结构
@@ -91,7 +91,7 @@ deskcast/
 cd host
 uv venv --python /usr/bin/python3 --system-site-packages --clear .venv   # 或 python3 -m venv
 .venv/bin/pip install -r requirements-dev.txt   # Windows 上会自动安装 pywin32
-.venv/bin/python -m pytest -q tests/test_deskcast.py   # 22 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py   # 23 passed
 ```
 
 Windows 上需要 `pywin32`（已写入 `requirements.txt` 条件依赖）：`pip install -r host/requirements-dev.txt` 即可；CI 在打包前校验 `import win32gui`。
@@ -245,7 +245,7 @@ USB 烧录（`pio run -t upload`）约 30 秒（含编译）；成功日志 `Wro
 
 ```bash
 cd host
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 22 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 23 passed
 export PLATFORMIO_CORE_DIR=~/.platformio
 pio run -d firmware/deskcast_device
 pio run -d firmware/tft_bringup
@@ -276,7 +276,7 @@ pio run -d firmware/tft_bringup
 
 ## 6. 发布流程（公开 GitHub 仓库）
 
-公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前代码版本：主机端 `v0.3.9`、固件 `v0.3.5`（裁边 JPEG proto 2 + 15s WS 超时 + 串口诊断）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
+公开仓库：<https://github.com/shixiuhai/deskcast>（MIT）。当前代码版本：主机端 `v0.4.0`、固件 `v0.3.5`（裁边 JPEG proto 2 + 15s WS 超时 + 串口诊断）；触摸 UI 归档在分支 `archive/touch-ui-v0.2.3`（上一发布 tag `v0.2.3`）。
 只提交代码、文档与 CHANGELOG；**不要提交**私有笔记、`secrets.h`、`.venv`、`.pio`、日志、本机备份。
 
 ### 6.1 提交与发布
@@ -286,8 +286,8 @@ cd deskcast
 git status
 git add -A && git commit -m "feat(firmware): ..."
 git push origin main
-# 发布 tag 以主机版本为准（CURRENT=v0.3.9）：
-CURRENT=v0.3.9
+# 发布 tag 以主机版本为准（CURRENT=v0.4.0）：
+CURRENT=v0.4.0
 git tag "$CURRENT" && git push origin "$CURRENT"
 gh release create "$CURRENT" --title "DeskCast $CURRENT" --notes-file /tmp/release-notes.md
 gh release upload "$CURRENT" \
@@ -304,7 +304,7 @@ gh release upload "$CURRENT" \
 - 主机版本：`host/deskcast_host/__init__.py::__version__`；固件：`main.cpp::FW_VERSION`。
 - **公开固件必须不带 `secrets.h` 编译**：把 `include/secrets.h` 临时移走 → `pio run`（必要时 `rm .pio/build/esp32dev/src/main.cpp.o`）→ `strings .pio/build/esp32dev/firmware.bin | grep -E 'SSID|WIFI_PASS|192.168.'` 无匹配 → 复制为 `deskcast-vX.Y.Z-firmware-clean.bin` → 恢复 `secrets.h`。
 - Windows 构建依赖 `pywin32`：`requirements.txt` 已含条件依赖；CI `host-build (windows-latest)` 会先跑 `python -c "import win32gui"` 再 PyInstaller，自动产出 `deskcast-host.exe`。
-- 检查清单：`implementation.md` 状态/对照最新；协议同步（hello proto/rect、0x03 fmt=0/1）；`pio run` Flash ≤ 70%、RAM ≤ 25%；pytest 22 passed；`spitest` 在目标板 `bad=0`；`git grep` 无凭据/无私有笔记；根有 MIT LICENSE；README 写明授权；CHANGELOG 有版本条目；打 tag 并推送。
+- 检查清单：`implementation.md` 状态/对照最新；协议同步（hello proto/rect、0x03 fmt=0/1）；`pio run` Flash ≤ 70%、RAM ≤ 25%；pytest 23 passed；`spitest` 在目标板 `bad=0`；`git grep` 无凭据/无私有笔记；根有 MIT LICENSE；README 写明授权；CHANGELOG 有版本条目；打 tag 并推送。
 
 ## 7. 常见故障排查
 
@@ -335,11 +335,11 @@ gh release upload "$CURRENT" \
 ## 8. 交接清单
 
 - **硬件**：ESP32 30-pin（ESP32-D0WD-V3，4MB Flash，无 PSRAM）+ 3.5 寸 480×320 ILI9488 SPI 屏（显示 9 针接线见 [wiring.md](wiring.md)）；触摸硬件已接线但固件不启用（归档分支 `archive/touch-ui-v0.2.3`）；喇叭未接。
-- **项目位置**：仓库根目录；版本对应见 `CHANGELOG.md`（当前主机 `0.3.9` / 固件 `v0.3.5`）。
+- **项目位置**：仓库根目录；版本对应见 `CHANGELOG.md`（当前主机 `0.4.0` / 固件 `v0.3.5`）。
 - **本地敏感文件**：`firmware/deskcast_device/include/secrets.h`（0600，不入库）；设备 NVS 保存 WiFi/主机/旋转/设备名；公开 Release 固件不带 secrets。
 - **运行服务**：主机端 `.venv/bin/python -m deskcast_host` 监听 `:8098`（日志 `host/agent.log`）；无桌面用 `--no-tray` 并另起 Xvfb（窗口抓取需要 X11 + `xdotool`）。
 - **配置**：启动目录 `deskcast.json`（device_address / fps / encoding / jpeg_quality / rotation / mirror_h / mirror_v）；设备 HTTP `GET /config` 可查当前 fw/name/host/port/rotation/w/h。
 - **配网方式**：长按 BOOT 2.5s → 手机/电脑连 `DeskCast-XXXX` → `http://192.168.4.1` → 选 2.4G WiFi/密码/主机 IP → 保存；成功后才写 NVS，失败/取消保留旧配置。
 - **烧录方式**：`cd firmware/deskcast_device && pio run -t upload`（CP2102 `/dev/ttyUSB0`）；详见 §3.1。串口诊断 `status` / `spitest`。
-- **测试**：主机端 `pytest -q tests/test_deskcast.py` → **22 passed**；固件 `pio run`（Flash 69.6% / RAM 20.3%）；实机串口自检 `spitest` → `bad=0`（40MHz）；CI `.github/workflows/ci.yml`。
+- **测试**：主机端 `pytest -q tests/test_deskcast.py` → **23 passed**；固件 `pio run`（Flash 69.6% / RAM 20.3%）；实机串口自检 `spitest` → `bad=0`（40MHz）；CI `.github/workflows/ci.yml`。
 - **已知限制与后续方向**：视频整屏重绘在无帧缓冲/TE 下仍可能有 SPI 扫描撕裂；80MHz SPI 当前硬件校验失败，默认 40MHz；2.4G 链路抖动仍可能造成偶发重连；WGC 抗遮挡未做。详见 [implementation.md](implementation.md) §4、§8。

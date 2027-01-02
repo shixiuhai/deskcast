@@ -8,7 +8,7 @@
 # 主机端（Python 3.10+）
 cd host
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q tests/test_deskcast.py      # 22 passed
+.venv/bin/python -m pytest -q tests/test_deskcast.py      # 23 passed
 .venv/bin/python -m deskcast_host --no-tray --host 0.0.0.0 --port 8098
 
 # 固件（PlatformIO，espressif32@6.13.0）

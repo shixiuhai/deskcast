@@ -320,6 +320,67 @@ def test_fit_rect_and_cropped_jpeg_protocol(tmp_path):
     asyncio.run(run())
 
 
+def test_roi_jpeg_patch_for_localized_change(tmp_path):
+    """自动模式局部大变化（>90 块）只发变化区域外接矩形的 fmt=1 JPEG 补丁。"""
+    assert Agent._tile_bbox([0], COLS, ROWS) == (0, 0, TILE, TILE)
+    assert Agent._tile_bbox([0, 2 * COLS + 3], COLS, ROWS) == (0, 0, 4 * TILE, 3 * TILE)
+    assert Agent._tile_bbox([], COLS, ROWS) is None
+
+    class FakeWS:
+        def __init__(self):
+            self.msgs: list[bytes] = []
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.msgs.append(bytes(data))
+
+    async def run():
+        agent = Agent(fps=30, settings_path=tmp_path / "deskcast.json")
+        agent.set_encoding("auto", 55)
+        ws = FakeWS()
+        dev = DeviceSession(ws=ws, peer="fake")
+        dev.hello = {"ip": "192.168.1.50", "rect": 1, "proto": 2, "fw": "v0.3.5"}
+        task = asyncio.create_task(agent._send_loop(dev))
+        loop = asyncio.get_running_loop()
+        base_arr = np.full((H, W, 3), 20, dtype=np.uint8)
+
+        async def push(arr, timeout: float = 1.0) -> bytes:
+            before = len(ws.msgs)
+            img = Image.fromarray(arr.copy())
+            agent.latest_img = img
+            agent.latest565 = to565(img)
+            agent.latest_rect = (0, 25, 480, 270)
+            agent.frame_id += 1
+            end = loop.time() + timeout
+            while len(ws.msgs) == before:
+                assert loop.time() < end, "等待发送超时"
+                await asyncio.sleep(0.01)
+            return ws.msgs[-1]
+
+        try:
+            m0 = await push(base_arr)
+            assert m0[0] == 0x03 and m0[1] == 0  # 首帧整屏清屏
+            # 变化 12x10 = 120 块（>90）限定在 x=32..224, y=48..208
+            local = base_arr.copy()
+            local[48:208, 32:224] = (240, 240, 240)
+            m1 = await push(local)
+            assert m1[1] == 1
+            x, y, w, h = struct.unpack_from("<HHHH", m1, 4)
+            assert (x, y, w, h) == (32, 48, 192, 160)
+            assert Image.open(io.BytesIO(m1[12:])).size == (192, 160)
+            # 全屏变化：回退到内容矩形 480x270
+            full = np.full((H, W, 3), 230, dtype=np.uint8)
+            m2 = await push(full)
+            assert m2[1] == 1
+            assert struct.unpack_from("<HHHH", m2, 4) == (0, 25, 480, 270)
+            assert Image.open(io.BytesIO(m2[12:])).size == (480, 270)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+
+
 def test_auto_mode_holds_jpeg_without_tile_mixing(tmp_path):
     """自动模式运动期保持整帧 JPEG；静止保持期结束后小改动才回到瓦片增量。"""
     class FakeWS:
