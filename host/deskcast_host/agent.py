@@ -27,7 +27,65 @@ from deskcast_host.settings import default_settings_path, load_settings, save_se
 from deskcast_host.sources import PatternSource, RegionSource, WindowSource
 from deskcast_host.tiles import MAX_TILES_PER_MSG, TILE, build_msg, pack_tiles, rect_tiles, tile_diff, to565
 
+try:  # Linux 上用于读取内核 TCP 发送队列；其他平台自动降级
+    import fcntl
+    import struct
+    import termios
+except ImportError:  # pragma: no cover - Windows/macOS
+    fcntl = struct = termios = None
+
 VALID_ROTATIONS = (0, 90, 180, 270)
+
+
+def _ws_transport(ws):
+    """尽力取到 ASGI WebSocket 底层的 asyncio transport（uvicorn websockets 实现）。"""
+    try:
+        send = getattr(ws, "_send", None)
+        for cell in getattr(send, "__closure__", None) or ():
+            try:
+                obj = cell.cell_contents
+            except ValueError:
+                continue
+            proto = getattr(obj, "__self__", None)
+            tr = getattr(proto, "transport", None)
+            if tr is not None:
+                return tr
+    except Exception:
+        pass
+    return None
+
+
+def _socket_unsent_bytes(sock) -> int | None:
+    """Linux TIOCOUTQ：内核发送队列里尚未交给网卡的字节数（不可用返回 None）。"""
+    if sock is None or fcntl is None or termios is None or not hasattr(termios, "TIOCOUTQ"):
+        return None
+    try:
+        packed = fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, struct.pack("i", 0))
+        return int(struct.unpack("i", packed)[0])
+    except Exception:
+        return None
+
+
+def _configure_ws_low_latency(ws) -> None:
+    """低延迟发送：缩小内核/用户态写缓冲，限制在途帧数，避免旧帧堆积。"""
+    tr = _ws_transport(ws)
+    if tr is None:
+        return
+    try:
+        # 小写缓冲高/低水位：单帧写满后立即触发 drain 反压，而不是默认 64KB 堆 5~7 帧
+        tr.set_write_buffer_limits(high=8192, low=4096)
+    except Exception:
+        pass
+    try:
+        sock = tr.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def canvas_size_for_rotation(rotation: int) -> tuple[int, int]:
@@ -73,6 +131,8 @@ class DeviceSession:
     sender_task: asyncio.Task | None = None
     force_tiles: set[int] = field(default_factory=set)
     reset_sent: bool = False
+    tx_seq: int = 0
+    backlog: int | None = None
 
 
 class Agent:
@@ -332,6 +392,7 @@ class Agent:
         client = getattr(ws, "client", None)
         peer = f"{client[0]}:{client[1]}" if client else "?"
         dev = DeviceSession(ws=ws, peer=peer)
+        _configure_ws_low_latency(ws)
         self.devices[dev_id] = dev
         self.log.add(f"设备已连接 {peer}（在线 {len(self.devices)}）")
 
@@ -382,6 +443,10 @@ class Agent:
                             dev.rx_tiles = int(obj.get("rx_tiles", dev.rx_tiles))
                         except Exception:
                             pass
+                        try:
+                            dev.backlog = (dev.tx_seq - int(obj.get("seq", 0))) & 0xFFFF
+                        except Exception:
+                            dev.backlog = None
                     elif t == "notify_ack":
                         self.log.add(f"通知回执 {peer}: {obj.get('id')} {obj.get('action')}")
                     elif t == "refresh_rect":
@@ -415,6 +480,32 @@ class Agent:
     # 自动模式下，变化瓦片外接矩形面积 ≤ 内容区面积 * 该比例时改发局部矩形 JPEG 补丁，
     # 只重绘变化区域（利用 proto 2 fmt=1），避免为局部变化整屏重刷造成闪烁/掉帧。
     ROI_MAX_AREA_RATIO = 0.6
+    # 低延迟发送：每次空闲后只取最新帧，最多一帧在途；上一帧未排空时产生的帧直接丢弃。
+    WS_UNSENT_LIMIT = 4096       # 内核发送队列允许残留字节（约 1 个 TCP 窗口的一部分）
+    WS_READY_MAX_WAIT_S = 1.0    # 等待排空上限，避免异常连接卡死发送循环
+
+    async def _wait_ws_ready(self, ws) -> None:
+        """等待上一帧发出（用户态写缓冲清空且内核发送队列低于阈值），期间新帧只更新 latest。"""
+        tr = _ws_transport(ws)
+        if tr is None:
+            return
+        sock = None
+        try:
+            sock = tr.get_extra_info("socket")
+        except Exception:
+            pass
+        deadline = time.monotonic() + self.WS_READY_MAX_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                if tr.is_closing():
+                    return
+                pending = tr.get_write_buffer_size()
+            except Exception:
+                return
+            unsent = _socket_unsent_bytes(sock)
+            if pending == 0 and (unsent is None or unsent <= self.WS_UNSENT_LIMIT):
+                return
+            await asyncio.sleep(0.002)
 
     @staticmethod
     def _tile_bbox(tiles: list[int], cols: int, rows: int) -> tuple[int, int, int, int] | None:
@@ -473,6 +564,7 @@ class Agent:
                 if dev.reset_sent:
                     dev.reset_sent = False
                     reset_state()
+                await self._wait_ws_ready(dev.ws)
                 fid = self.frame_id
                 enc = self.encoding
                 if enc != last_enc:
@@ -572,6 +664,9 @@ class Agent:
                                 encode_img = img.crop((x, y, x + rw, y + rh)) if use_rect else img
                                 jpg = await asyncio.to_thread(self._encode_jpeg, encode_img, self.jpeg_quality)
                             if jpg:
+                                if not force_refresh and self.frame_id != fid:
+                                    # 编码期间已有更新帧：丢弃本帧，下一轮直接发最新帧
+                                    continue
                                 seq = (seq + 1) & 0xFFFF
                                 if use_rect:
                                     head = bytes((0x03, 1, seq & 0xFF, (seq >> 8) & 0xFF)) + b"".join(
@@ -589,6 +684,7 @@ class Agent:
                                 msg = head + jpg
                                 async with dev.send_lock:
                                     await dev.ws.send_bytes(msg)
+                                dev.tx_seq = seq
                                 tiles_s += 1
                                 bytes_s += len(msg)
                                 frames_s += 1
@@ -603,6 +699,7 @@ class Agent:
                                 seq = (seq + 1) & 0xFFFF
                                 async with dev.send_lock:
                                     await dev.ws.send_bytes(msg)
+                                dev.tx_seq = seq
                                 tiles_s += len(batch)
                                 bytes_s += len(msg)
                             frames_s += 1
@@ -842,6 +939,8 @@ class Agent:
                 "seq": d.last_status.get("seq"),
                 "online_s": round(time.time() - d.connected_at, 1),
                 "fps": d.fps, "tiles_s": d.tiles_s, "bytes_s": d.bytes_s,
+                "tx_seq": d.tx_seq,
+                "backlog": d.backlog,
             })
         return {
             "version": __version__,

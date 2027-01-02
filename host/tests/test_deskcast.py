@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import time
 import os
 import platform
 import struct
@@ -377,6 +378,62 @@ def test_roi_jpeg_patch_for_localized_change(tmp_path):
             assert m2[1] == 1
             assert struct.unpack_from("<HHHH", m2, 4) == (0, 25, 480, 270)
             assert Image.open(io.BytesIO(m2[12:])).size == (480, 270)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+
+
+def test_latest_frame_only_drops_stale_encoding(tmp_path):
+    """编码期间产生新帧时丢弃旧帧，只发送最新帧（低延迟）。"""
+    class FakeWS:
+        def __init__(self):
+            self.msgs: list[bytes] = []
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.msgs.append(bytes(data))
+
+    async def run():
+        agent = Agent(fps=30, settings_path=tmp_path / "deskcast.json")
+        agent.set_encoding("auto", 90)
+        ws = FakeWS()
+        dev = DeviceSession(ws=ws, peer="fake")
+        orig = Agent._encode_jpeg
+        calls = {"n": 0}
+
+        def slow_first_encode(img, quality):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                time.sleep(0.08)
+            return orig(img, quality, 15000, 15300)
+
+        agent._encode_jpeg = slow_first_encode  # type: ignore[method-assign]
+        task = asyncio.create_task(agent._send_loop(dev))
+        loop = asyncio.get_running_loop()
+
+        def set_frame(color):
+            img = Image.new("RGB", (W, H), color)
+            agent.latest_img = img
+            agent.latest565 = to565(img)
+            agent.latest_rect = (0, 0, W, H)
+            agent.frame_id += 1
+
+        try:
+            set_frame((10, 20, 30))
+            await asyncio.sleep(0.02)  # 第一帧进入慢编码
+            set_frame((230, 30, 30))    # 编码期间更新到新帧
+            end = loop.time() + 1.5
+            while not ws.msgs:
+                assert loop.time() < end, "等待发送超时"
+                await asyncio.sleep(0.01)
+            assert calls["n"] >= 2, "旧帧应被丢弃，重新编码最新帧"
+            msg = ws.msgs[0]
+            assert msg[0] == 0x03 and msg[1] == 0
+            decoded = Image.open(io.BytesIO(msg[4:])).convert("RGB")
+            r, g, b = decoded.getpixel((W // 2, H // 2))
+            assert r > 150 and g < 100, f"应发送最新红帧，实际像素 {(r, g, b)}"
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

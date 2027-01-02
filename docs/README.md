@@ -17,7 +17,7 @@ DeskCast：ESP32 + 3.5 寸 480×320 ILI9488 SPI TFT 的桌面窗口/区域投屏
 ## 快速命令
 
 ```bash
-# 主机端测试（23 项）
+# 主机端测试（24 项）
 cd host && .venv/bin/python -m pytest -q tests/test_deskcast.py
 
 # 启动主机端（Web 控制台 http://127.0.0.1:8098/）

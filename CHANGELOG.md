@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.2 (2027-01-02)
+
+### 低延迟最新帧发送（丢旧帧，不排队）
+- `_send_loop` 每轮先等上一帧排空再取最新帧：`_wait_ws_ready()` 要求用户态写缓冲为 0 且内核 TCP 发送队列 ≤4KB（Linux TIOCOUTQ，上限 1s 防卡死）；期间新帧只更新 `latest_*`，不排队
+- 连接建立时设置 WebSocket transport 写缓冲高/低水位 8KB/4KB、`SO_SNDBUF=8KB`、`TCP_NODELAY`；编码期间若已有更新帧到达，丢弃刚编码的旧帧并重新编码最新帧
+- 设备 `status` 回传时计算 `backlog = (tx_seq - 设备已处理seq)`；实测自动模式全屏视频在途帧稳定 **backlog=1**（改动前 TCP/用户态缓冲可堆多帧），帧率按设备/链路可持续速度（当前 2.4G 环境约 3–5fps，q90 画质优先）换取最低延迟与同步感
+- 新增 `test_latest_frame_only_drops_stale_encoding` 回归；pytest 24 项通过
+- 固件仍 `v0.3.5`；主机端 `0.4.2`
+
 ## v0.4.1 (2027-01-02)
 
 ### 画质优先：JPEG 默认 q90 + 15KB 帧预算
